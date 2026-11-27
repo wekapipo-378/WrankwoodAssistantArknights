@@ -292,10 +292,36 @@ class _PromptGuard:
         self._lock = threading.Lock()
         self._held = False
         self._pending: list[str] = []
+        # run 会话期间 _live=True：后台输出不再攒着，直接刷到屏幕。
+        # 只有「等命令」的空闲时刻才需要攒（免得糊在 waa> 那一行）。
+        self._live = False
+        self._need_nl = False
 
     def hold(self) -> None:
         with self._lock:
             self._held = True
+            self._need_nl = True
+
+    def set_live(self, live: bool) -> None:
+        """run 开始/结束时切换"实时直通"。
+
+        run 期间主线程一直阻塞在 input()，若不直通，执行器/热键/计数的
+        print 会全部攒在缓冲里，控制台从 run 到结束一片空白——不开日志时
+        看起来就像"什么都没跑"。开启后后台线程的输出立即写屏。
+        """
+        with self._lock:
+            if self._live == bool(live):
+                return
+            self._live = bool(live)
+            pending, self._pending = self._pending, []
+            self._need_nl = False
+        if pending:
+            try:
+                for chunk in pending:
+                    self._stream.write(chunk)
+                self._stream.flush()
+            except Exception:
+                pass
 
     def release(self) -> None:
         with self._lock:
@@ -315,10 +341,24 @@ class _PromptGuard:
             return 0
         if (threading.current_thread() is not threading.main_thread()):
             with self._lock:
-                if self._held:
+                if self._held and not self._live:
                     self._pending.append(data)
                     return len(data)
-        self._stream.write(data)
+                # 实时输出正好落在 waa> 那一行上：先换行，别把提示符糊掉。
+                newline = self._held and self._need_nl
+                self._need_nl = False
+            try:
+                if newline:
+                    self._stream.write("\n")
+                self._stream.write(data)
+            except Exception:
+                # 和 _Tee 一样吞掉写失败：print 出错不能把执行器线程打死。
+                pass
+            return len(data)
+        try:
+            self._stream.write(data)
+        except Exception:
+            pass
         return len(data)
 
     def flush(self):
@@ -364,7 +404,10 @@ class ConsoleSession:
         self.preview_offset = int(self.args.start_offset)
         self._auto_enter_failure = ""
         self.run_logger = None
-        self.log_enabled = False   # 日志默认关闭，输入 log on 才记录
+        # 日志默认开启：每次 run 都留一份 out\logs\run_*.log（交接文档的口径）。
+        # 以前默认关闭 + 要手动 log on，不熟悉的人会以为"程序跑不起来"。
+        self.log_enabled = True
+        self._guard = None         # 控制台输出守卫，run 期间切成实时直通
         self._verbose = False      # 调试输出默认关闭，输入 verbose on 才打印细节
         self._hud_tpl = None
         self._closed = False
@@ -512,6 +555,9 @@ class ConsoleSession:
             self.executor.mark_suspended = True
         resume_raw, resume_offset = self._current_frame_state()
         try:
+            # 地图投影按 16:9 标定：16:10 的部署视角是 16:9 画面拉满，
+            # 格子的比例位置不变。按实际宽高比重算过，反而把左边格子推偏
+            # 60px（2026-11-27 12:14 那轮 D2 落在砖缝上就是这么来的）。
             axis = read_axis(path)
             rate, neg_speed, neg_declared, rate_src, declared = (
                 _resolve_rate_config(axis, self.args.cost_rate))
@@ -735,16 +781,16 @@ class ConsoleSession:
                     f"游戏窗口没能切到前台（当前前台：{fg_title}）")
                 print(self._auto_enter_failure)
                 return False
-            left, top, cw, ch = client_rect(self.hwnd)
+            left, top, cw, ch = self._content_screen_rect()
             if click_pt is not None:
-                # OCR 坐标是 1920×1080 标准坐标，按客户区缩放。
+                # OCR 坐标是 1920×1080 标准坐标，按内容区缩放。
                 sx = left + int(click_pt[0] / 1920.0 * cw)
                 sy = top + int(click_pt[1] / 1080.0 * ch)
             else:
                 sx = left + int(0.862 * cw)
                 sy = top + int(0.700 * ch)
             print(f"foreground={_is_foreground(self.hwnd)} "
-                  f"client={cw}x{ch} click=({sx},{sy})")
+                  f"content={cw}x{ch} click=({sx},{sy})")
             mouse_click(sx, sy)
             print(f"第 {attempt}/{max_attempts} 次点击“开始行动” "
                   f"({sx},{sy})，等待战斗 HUD…")
@@ -886,6 +932,9 @@ class ConsoleSession:
             print(f"run 初始化失败：{exc}")
             return
         self.running = True
+        # run 期间控制台实时出字：不需要开日志也能看到每一步（stop 后恢复攒输出）。
+        if self._guard is not None:
+            self._guard.set_live(True)
         # 退出关卡自动 stop：守护线程跟着整个 run 会话走（含轴跑完后的
         # F6 待命阶段），_end_run_session 里统一停。
         self._start_battle_watcher()
@@ -1054,8 +1103,24 @@ class ConsoleSession:
     def _battle_watcher_loop(self) -> None:
         """run 会话期间的后台守护：退出关卡 -> 自动 stop 本次 run。"""
         ev = self._watcher_stop
+        blank = 0
+        warned = False
         while not ev.wait(0.5):
             try:
+                # 费用条连续读不到：抓帧区域和客户区对不上（窗口被缩放/切过
+                # 全屏）的典型症状。这时帧号不动、每个动作都会“失败”，
+                # 先在控制台点出来，别让人对着日志猜。
+                last = getattr(self.counter, "last", None)
+                if (getattr(self.counter, "in_battle", False) and last is not None
+                        and getattr(last, "width", 0) == 0):
+                    blank += 1
+                    if blank >= 4 and not warned:
+                        warned = True
+                        print("WARNING: 费用条连续 2 秒读不到（宽=0）。"
+                              "多半是抓帧区域和客户区没对齐：核对日志头部的 "
+                              "client / frame 尺寸，以及客户区是不是 16:9")
+                else:
+                    blank = 0
                 if not self._battle_exit_should_stop():
                     continue
                 dur = self.counter.out_of_battle_s()
@@ -1108,6 +1173,9 @@ class ConsoleSession:
             pass
         self._stop_f6_service()
         self.running = False
+        # 回到空闲：后台输出重新攒到下一次回车，不再糊屏幕。
+        if self._guard is not None:
+            self._guard.set_live(False)
         phase = getattr(self.executor, "phase", "") if self.executor else ""
         footer = (
             f"status: {status}\n"
@@ -1282,6 +1350,17 @@ class ConsoleSession:
         try:
             import tkinter as tk
             from tkinter import filedialog
+        except ImportError:
+            # 便携版 Python 常常不带 tkinter。缺的只是弹框，load/run 本身不受
+            # 影响，这里退化成在控制台里问路径，不至于让 load（无参数）报错。
+            print(f"没有 tkinter，不能弹文件框（{title}）。"
+                  "直接输入路径，回车确认，留空取消：")
+            try:
+                text = input("路径：")
+            except (EOFError, KeyboardInterrupt):
+                return None
+            return self._resolve_path(text)
+        try:
             root = tk.Tk()
             root.withdraw()
             root.attributes("-topmost", True)
@@ -1325,6 +1404,52 @@ class ConsoleSession:
                 self.executor.mark_suspended = False
         return ok
 
+    def _content_aspect(self) -> float:
+        """识别/点击区域的宽高比，用来重算地图投影（16:9 = 1.7778）。"""
+        _, _, cw, ch = self._content_screen_rect()
+        return (cw / ch) if ch else 16 / 9
+
+    def _content_screen_rect(self) -> tuple[int, int, int, int]:
+        """识别/点击用的屏幕矩形。
+
+        普通 16:9 窗口 = 客户区；16:10 全屏 = 抓屏时裁出来的那块 16:9
+        内容区（去掉上下黑边）。点击必须和识别用同一块区域。
+        """
+        left, top, cw, ch = client_rect(self.hwnd)
+        rect = getattr(self.stream, "content_rect", None)
+        if rect:
+            x0, y0, fw, fh = rect
+            if 0 <= x0 < cw and 0 <= y0 < ch and fw >= 32 and fh >= 18:
+                return left + x0, top + y0, fw, fh
+        return left, top, cw, ch
+
+    def _geometry_summary(self) -> str:
+        """日志头部的窗口几何：客户区 / 内容区 / 抓帧尺寸 / 是否 16:9。
+
+        以后排查“点偏了”“费用条读不到”，先看这几行对不对得上。
+        """
+        try:
+            l, t, cw, ch = client_rect(self.hwnd)
+        except Exception as exc:
+            return f"client: 读取失败 {exc!r}"
+        rect = getattr(self.stream, "content_rect", None)
+        if rect and tuple(rect) != (0, 0, cw, ch):
+            x0, y0, fw, fh = rect
+            geo = (f"client: {cw}x{ch} @({l},{t})  "
+                   f"content: {fw}x{fh} @({x0},{y0})（16:10 黑边已裁）")
+        else:
+            fw, fh = cw, ch
+            geo = f"client: {cw}x{ch} @({l},{t})"
+        latest = self.stream.latest()
+        img = (f"{latest.shape[1]}x{latest.shape[0]}"
+               if latest is not None else "?")
+        note = ""
+        ratio = fw / max(1, fh)
+        if abs(ratio - 16 / 9) > 0.02:
+            note = f"（比例 {ratio:.3f}，不是 16:9，按钮/费用条识别会错位）"
+        return f"{geo}\n" \
+               f"frame: {img}（识别前统一缩放到 1920x1080）{note}"
+
     def start_run_log(self, command: str) -> None:
         """每次 run 创建独立日志；stdout/stderr 全线程 tee 到文件。"""
         if self.run_logger is not None:
@@ -1349,7 +1474,8 @@ class ConsoleSession:
                 f"axis: {self.axis_path or '（无）'}\n"
                 f"default_dir: {self.default_dir}\n"
                 f"screen: {getattr(self.stream, 'cw', '?')}x"
-                f"{getattr(self.stream, 'ch', '?')}"
+                f"{getattr(self.stream, 'ch', '?')}\n"
+                f"{self._geometry_summary()}"
             )
             logger = RunLogger(path, header)
             logger.start()
@@ -1368,7 +1494,7 @@ class ConsoleSession:
         print(f"运行日志已保存：{logger.path}")
 
     def log_command(self, rest: str) -> None:
-        """log on / off：开关 run 日志记录。默认关闭。"""
+        """log on / off：开关 run 日志记录。默认开启。"""
         arg = rest.strip().lower()
         if arg in ("on", "1", "开"):
             if self.log_enabled:
@@ -1584,7 +1710,7 @@ class ConsoleSession:
             preload.join(timeout=1.5)
         print(f"WAA (WrankwoodAssistantArknights) v{__version__}（{VERSION_CHANNEL}）")
         print("键位：F5 打轴记录当前帧 · F6 暂停/恢复")
-        print("输入 help 查看全部命令；log on 开启日志记录。")
+        print("输入 help 查看全部命令；每次 run 默认写日志，log off 可关。")
         if self.auto_showframe and not getattr(self.args, "no_showframe", False):
             try:
                 if self.counter is None:
@@ -1594,6 +1720,7 @@ class ConsoleSession:
                 print(f"帧窗口自动打开失败：{exc!r}"
                       "（用 showframe 手动开，或 showframe auto off 关掉自动打开）")
         guard = _PromptGuard(sys.stdout)
+        self._guard = guard
         sys.stdout = guard
         try:
             return self._console_loop(guard)
@@ -1746,7 +1873,7 @@ class ConsoleSession:
         print("  offset [值]      查看/设置 offset（绝对；可写 +5/-5）")
         print("")
         print("  ── 系统 ──")
-        print("  log on / off     开启 / 关闭 run 日志记录（默认关闭）")
+        print("  log on / off     开启 / 关闭 run 日志记录（默认开启）")
         print("  verbose on / off 开启 / 关闭调试细节输出（默认关闭）")
         print("  bind [文件夹]    设置/查看默认文件夹")
         print("  update           立即从 GitHub 更新本地地图/头像/角色表")
@@ -2093,7 +2220,12 @@ def run_selftest() -> int:
         return "帧窗程序就位" if os.path.exists(path) else "开发模式，用 pythonw"
 
     def _tk_dialog():
-        import tkinter as tk
+        try:
+            import tkinter as tk
+        except ImportError as exc:
+            # 只影响 load/write 不带参数时的弹框；带路径照常能用。
+            raise RuntimeError(
+                f"缺少 tkinter（{exc}）；仅影响文件弹框，可用 load <路径>") from exc
         root = tk.Tk()
         root.withdraw()
         root.destroy()

@@ -131,6 +131,53 @@ def _get_flag_template() -> np.ndarray | None:
     return _flag_template
 
 
+def _to_standard(frame_bgr: np.ndarray) -> np.ndarray:
+    """画面 -> 1280x720，纵向按"底部对齐"缩放。
+
+    16:9 就是普通缩放；16:10 时先按宽度缩放（1280x800），再取最下面
+    720 行。卡行、旗标、部署按钮这些元素都贴着画面底部，这样它们的位置
+    和 16:9 完全一致，模板和固定像素偏移都不用改。代价只是顶部少 80 行，
+    而视觉只关心底部。
+    """
+    if frame_bgr is None:
+        return frame_bgr
+    h, w = frame_bgr.shape[:2]
+    if (w, h) == STANDARD_SIZE:
+        return frame_bgr
+    if w <= 0 or h <= 0:
+        return frame_bgr
+    scaled_h = int(round(h * STANDARD_SIZE[0] / float(w)))
+    interp = cv2.INTER_AREA if w > STANDARD_SIZE[0] else cv2.INTER_CUBIC
+    img = cv2.resize(frame_bgr, (STANDARD_SIZE[0], scaled_h),
+                     interpolation=interp)
+    if scaled_h == STANDARD_SIZE[1]:
+        return img
+    if scaled_h > STANDARD_SIZE[1]:
+        return img[scaled_h - STANDARD_SIZE[1]:, :]
+    pad = STANDARD_SIZE[1] - scaled_h
+    return cv2.copyMakeBorder(img, pad, 0, 0, 0,
+                              cv2.BORDER_CONSTANT, value=(0, 0, 0))
+
+
+def to_frame_ratio(x_std: float, y_std: float,
+                   frame_bgr: np.ndarray) -> tuple[float, float]:
+    """1280x720（底部对齐）坐标 -> 原始画面比例坐标。
+
+    视觉统一在“按宽度缩放 + 取底部 720 行”的标准图上工作，16:9 时
+    两者等价；16:10 时标准图上方被裁掉了 off 行，换算回去才不会把
+    卡片点高 10 像素。
+    """
+    if frame_bgr is None:
+        return x_std / STANDARD_SIZE[0], y_std / STANDARD_SIZE[1]
+    h, w = frame_bgr.shape[:2]
+    if w <= 0 or h <= 0:
+        return x_std / STANDARD_SIZE[0], y_std / STANDARD_SIZE[1]
+    scaled_h = h * STANDARD_SIZE[0] / float(w)
+    off = max(0.0, scaled_h - STANDARD_SIZE[1])
+    return (x_std / STANDARD_SIZE[0],
+            (y_std + off) / (STANDARD_SIZE[1] + off))
+
+
 def find_operator_flags(frame_bgr: np.ndarray) -> list[tuple[float, float, float]]:
     """找待部署卡顶部的小旗标，返回 (x, y, score)，坐标是 1280x720。
 
@@ -140,7 +187,7 @@ def find_operator_flags(frame_bgr: np.ndarray) -> list[tuple[float, float, float
     tpl = _get_flag_template()
     if tpl is None:
         return []
-    frame = cv2.resize(frame_bgr, STANDARD_SIZE, interpolation=cv2.INTER_AREA)
+    frame = _to_standard(frame_bgr)
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     x0, y0, w, h = FLAG_ROI
     x1 = min(STANDARD_SIZE[0], x0 + w)
@@ -170,7 +217,7 @@ def operator_cards(frame_bgr: np.ndarray) -> list[dict]:
 
     返回 dict：click=(cx,cy), avatar=(x,y,w,h), scale, flag_score。
     """
-    frame = cv2.resize(frame_bgr, STANDARD_SIZE, interpolation=cv2.INTER_AREA)
+    frame = _to_standard(frame_bgr)
     flags = find_operator_flags(frame)
     if not flags:
         return []
@@ -217,7 +264,7 @@ def rightmost_card_center(frame_bgr: np.ndarray) -> tuple[float, float] | None:
     if card is None:
         return None
     x, y = card["click"]
-    return x / STANDARD_SIZE[0], y / STANDARD_SIZE[1]
+    return to_frame_ratio(x, y, frame_bgr)
 
 
 def _match_target_card(gray: np.ndarray, card: dict,
@@ -309,7 +356,7 @@ def locate_avatar(frame_bgr: np.ndarray, oper: str) -> tuple[float, float, float
     匹配；这样单位多、头像缩小时，点击点仍由卡片位置决定，不需要
     在整个待部署区盲搜头像。找不到旗标时才退回全区域匹配。
     """
-    frame = cv2.resize(frame_bgr, STANDARD_SIZE, interpolation=cv2.INTER_AREA)
+    frame = _to_standard(frame_bgr)
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
     cards = operator_cards(frame)
@@ -338,10 +385,11 @@ def locate_avatar(frame_bgr: np.ndarray, oper: str) -> tuple[float, float, float
             print(f"  avatar card-match cards={len(cards)} "
                   f"scale={card['scale']:.2f} "
                   f"score={score:.3f} flag={card['flag_score']:.3f}")
-            return (float(cx / STANDARD_SIZE[0]),
-                    float(cy / STANDARD_SIZE[1]), float(score))
+            rx, ry = to_frame_ratio(cx, cy, frame_bgr)
+            return (rx, ry, float(score))
         raise RuntimeError(
-            f"待部署区没找到 {oper}，最高卡片匹配 {best_score:.3f}")
+            f"待部署区没找到 {oper}，最高卡片匹配 {best_score:.3f}"
+            "（费用不够时卡片会变灰、识别不到；也确认它没被选中/已部署）")
 
     # 没有旗标时的兜底：全待部署区多尺寸匹配。
     l, t, r, b = OPERATOR_AREA_RATIO
@@ -388,7 +436,9 @@ def locate_avatar(frame_bgr: np.ndarray, oper: str) -> tuple[float, float, float
                   f"cards={len(cards)} scale={nearest['scale']:.2f}")
     print(f"  avatar fallback cards={len(cards)} "
           f"scale={best_scale:.2f} score={best_score:.3f}")
-    return float(x), float(y), float(best_score)
+    rx, ry = to_frame_ratio(x * STANDARD_SIZE[0], y * STANDARD_SIZE[1],
+                            frame_bgr)
+    return float(rx), float(ry), float(best_score)
 
 
 def _resource_mtime() -> tuple[float, float]:
@@ -578,8 +628,7 @@ def identify_cards(frame_bgr: np.ndarray,
       click           卡片点击点（1280×720 标准坐标）
     卡的数量和位置仍由 MAA 旗标检测给出；头像匹配只负责“是谁”。
     """
-    frame = cv2.resize(frame_bgr, STANDARD_SIZE,
-                       interpolation=cv2.INTER_AREA)
+    frame = _to_standard(frame_bgr)
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     cards = operator_cards(frame)
     templates = _get_card_templates(log)

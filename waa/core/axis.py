@@ -138,7 +138,14 @@ def convert_position(pos: str, height: int, width: int) -> tuple[int, int]:
     return (int(pos[1:]) - 1, height - 1 - (ord(pos[0]) - ord("A")))
 
 
-def transform_map_to_view(level: dict, side: bool) -> list[list[tuple[float, float]]]:
+def transform_map_to_view(level: dict, side: bool,
+                          aspect: float = 16 / 9) -> list[list[tuple[float, float]]]:
+    """地图格 -> 屏幕归一化坐标（0~1）。
+
+    aspect = 画面宽/高。透视矩阵的 x 项是 1/(aspect·tan(fov/2))，prts-plus 的
+    原始数据是按 16:9 标定的（9/16），所以 16:10 下必须按 1.6 重算，否则格子
+    会横向错开、部署落点偏。
+    """
     degree = math.pi / 180
     height, width = level["height"], level["width"]
     x, y, z = level["view"][1 if side else 0]
@@ -150,7 +157,7 @@ def transform_map_to_view(level: dict, side: bool) -> list[list[tuple[float, flo
         [0, 0, 0, 1],
     ])
     perspective = np.array([
-        [9 / 16 / math.tan(20 * degree), 0, 0, 0],
+        [1.0 / max(0.1, aspect) / math.tan(20 * degree), 0, 0, 0],
         [0, 1 / math.tan(20 * degree), 0, 0],
         [0, 0, -(1000 + 0.3) / (1000 - 0.3), -(1000 * 0.3 * 2) / (1000 - 0.3)],
         [0, 0, -1, 0],
@@ -259,7 +266,7 @@ def parse_rate_value(value):
     return None
 
 
-def read_axis(path: str) -> Axis:
+def read_axis(path: str, aspect: float = 16 / 9) -> Axis:
     wb = load_workbook(path, data_only=True, keep_vba=path.lower().endswith(".xlsm"))
     ws = wb["作战记录"]
     headers: dict[str, int] = {}
@@ -299,8 +306,8 @@ def read_axis(path: str) -> Axis:
     if not map_code:
         map_code = settings.get("关卡代号") or settings.get("关卡名")
     map_data = load_map_by_code(str(map_code)) if map_code else None
-    view_side = transform_map_to_view(map_data, True) if map_data else None
-    view_front = transform_map_to_view(map_data, False) if map_data else None
+    view_side = transform_map_to_view(map_data, True, aspect) if map_data else None
+    view_front = transform_map_to_view(map_data, False, aspect) if map_data else None
     height = map_data["height"] if map_data else 0
     width = map_data["width"] if map_data else 0
 

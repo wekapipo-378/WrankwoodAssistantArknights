@@ -51,19 +51,50 @@ CAP_DARK = 5.0        # 条帽-参考 < 5 → 0/30（前 10 秒的纯黑态）
 
 STANDARD_FRAME = (1920, 1080)
 
+# 最近一次 normalize_frame 的纵向缩放系数：底部锚定的 UI 在非 16:9 画面里
+# 会比 16:9 低/高一点，费用条 ROI 要按这个系数换算（16:9 恒等于 1.0）。
+_last_vscale = 1.0
+
 
 def normalize_frame(frame: np.ndarray) -> np.ndarray:
-    """16:9 其他分辨率 -> 1920×1080，固定像素 ROI 才能继续用。
+    """把游戏画面缩到 1920×1080，固定像素 ROI 才能继续用。
 
-    只在“客户区本身就是 16:9 游戏画面”时成立；UI 缩放必须 100%。
+    16:9 的任何分辨率都是纯缩放；16:10 时下面这块要配合 bar_rows()：
+    UI 是按宽度缩放 + 上下贴边排的，底部元素在归一化图里会整体下移。
     """
+    global _last_vscale
     if frame is None:
         return frame
     h, w = frame.shape[:2]
     if w == STANDARD_FRAME[0] and h == STANDARD_FRAME[1]:
+        _last_vscale = 1.0
         return frame
+    # (W/1920)·(1080/H)：16:9 恒为 1；2560x1600 时约 0.9
+    _last_vscale = (w / float(STANDARD_FRAME[0])) * (1080.0 / h)
     interp = cv2.INTER_AREA if w > STANDARD_FRAME[0] else cv2.INTER_CUBIC
     return cv2.resize(frame, STANDARD_FRAME, interpolation=interp)
+
+
+def bar_rows(margin: int = 2) -> tuple[int, int]:
+    """费用条在 1920×1080 归一化图里的行范围。
+
+    费用条贴着画面底部：16:9 实测 811~817；2560×1600 实测 838~843
+    （271 的底部距离 ×0.9）。按底部锚点换算，16:9 原样返回。
+    """
+    k = _last_vscale
+    if abs(k - 1.0) < 1e-3:
+        return BAR_Y0, BAR_Y1
+    h = STANDARD_FRAME[1]
+    y0 = h - (h - BAR_Y0) * k
+    y1 = h - (h - BAR_Y1) * k
+    return (max(0, int(round(y0)) - margin),
+            min(h, int(round(y1)) + margin))
+
+
+def bar_body(gray: np.ndarray) -> np.ndarray:
+    """取费用条那一行带（已按画面比例换算过位置）。"""
+    y0, y1 = bar_rows()
+    return gray[y0:y1, :]
 
 
 @dataclass
@@ -123,7 +154,7 @@ def _track_level(body: np.ndarray) -> float:
 
 def classify_frame(gray: np.ndarray) -> BarVisual:
     """输入完整客户区灰度图（1920×1080），背景自适应。"""
-    body = gray[BAR_Y0:BAR_Y1, :]
+    body = bar_body(gray)
     ref = float(body[:, REF_X0:REF_X1].mean())
     cap = float(body[:, CAP_X0:CAP_X1].mean())
     cap_diff = cap - ref
@@ -201,7 +232,7 @@ def looks_like_start_screen(gray: np.ndarray, threshold: float = 0.55) -> bool:
 
 def looks_like_cost_bar(gray: np.ndarray) -> bool:
     """这一帧像不像战斗里的费用条（用来等开局/防止在别界面起锚）。"""
-    body = gray[BAR_Y0:BAR_Y1, :]
+    body = bar_body(gray)
     if body.shape[0] < 6:
         return False
     v = classify_frame(gray)
@@ -223,7 +254,7 @@ def measure_bar(gray: np.ndarray):
     宽度用“从槽左端开始的连续亮段”，阈值跟着空槽亮度走（背景自适应），
     和 fp24 模型校准过（模型宽 - 1）。
     """
-    body = gray[BAR_Y0:BAR_Y1, :]
+    body = bar_body(gray)
     ref = float(body[:, REF_X0:REF_X1].mean())
     cap = float(body[:, CAP_X0:CAP_X1].mean())
     cap_diff = cap - ref
