@@ -8,30 +8,38 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 import cv2
 
-sys.path.insert(0, ".")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 from waa.core.frame_counter import WAAFrameCounter  # noqa: E402
+
+# 夹具在仓库整理后落在 archive/bar_shots
+SHOTS = os.path.join(ROOT, "archive", "bar_shots")
+if not os.path.isdir(SHOTS):
+    SHOTS = os.path.join(ROOT, "out", "bar_shots")
 
 CACHE: dict[str, "cv2.Mat"] = {}
 
 
-def load(path: str):
-    if path not in CACHE:
-        CACHE[path] = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2GRAY)
-    return CACHE[path]
+def load(name: str):
+    if name not in CACHE:
+        path = os.path.join(SHOTS, name)
+        CACHE[name] = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2GRAY)
+    return CACHE[name]
 
 
 def pre_img(phase: int):
-    return load(f"out/bar_shots/pre/{phase + 1:02d}.png")
+    return load(f"pre/{phase + 1:02d}.png")
 
 
 def post_img(phase: int):
     if phase == 30:
-        return load("out/bar_shots/post/01.png")
-    return load(f"out/bar_shots/post/{phase + 1:02d}.png")
+        return load("post/01.png")
+    return load(f"post/{phase + 1:02d}.png")
 
 
 def build_schedule():

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -110,36 +111,125 @@ def _run_from_slot_start(body: np.ndarray, threshold: float,
 
 
 def _track_level(body: np.ndarray) -> float:
-    """空槽亮度：最右 25 列列均值的**最小值**。
+    """空槽亮度的稳健估计：最右 6 列的中位数。
 
-    填充是亮白、空槽是暗色叠加；宽度 <=174 时右端必定还有空槽，最小值就是它。
-    （整条 180 的情况在调用前已经判掉。）
+    宽度 <=174 时右端必定还有空槽（整条 180 已在调用前判掉），
+    所以最右几列就是当前帧的空槽颜色。用中位数而不是 min，
+    避免背景里一根暗线把阈值拉低、把背景亮点误算成填充。
     """
     cm = body[:, BAR_X0:BAR_X1].mean(axis=0)
     if cm.size == 0:
         return 0.0
-    return float(np.min(cm[-25:]))
+    return float(np.median(cm[-6:]))
+
+
+# 双电平自适应阈值：把列均值分成“空槽”和“填充”两簇，阈值取两簇中点。
+# 这样半透明白条在亮背景上变暗、空槽在亮背景上变亮时，阈值跟着整体移动，
+# 不再依赖写死的 200 / +60。
+ADAPTIVE_MIN_GAP = 12.0   # 两簇中位数差小于这个值，认为没有填充
+ADAPTIVE_MIN_ROWS = 4     # 6 行里至少 4 行超过阈值，过滤背景细线/文字
+
+
+def _otsu_threshold(values: np.ndarray) -> int:
+    """0..255 一维数据的 Otsu 阈值。"""
+    vals = np.clip(np.rint(np.asarray(values, dtype=np.float32)),
+                   0, 255).astype(np.int32)
+    if vals.size == 0:
+        return 128
+    hist = np.bincount(vals, minlength=256).astype(np.float64)
+    total = float(hist.sum())
+    if total <= 0:
+        return 128
+    prob = hist / total
+    omega = np.cumsum(prob)
+    mu = np.cumsum(prob * np.arange(256, dtype=np.float64))
+    mu_total = float(mu[-1])
+    denom = omega * (1.0 - omega)
+    sigma = np.zeros(256, dtype=np.float64)
+    valid = denom > 1e-12
+    sigma[valid] = ((mu_total * omega[valid] - mu[valid]) ** 2
+                    / denom[valid])
+    # 0 和 255 不应作为分割点（否则空槽噪声会被分成两簇）
+    return int(np.argmax(sigma[1:255]) + 1)
+
+
+def _adaptive_levels(body: np.ndarray):
+    """返回 (threshold, track, low, high, full)。
+
+    threshold=None 表示没有找到可靠的两电平，宽度按 0 处理。
+    """
+    cm = body[:, BAR_X0:BAR_X1].mean(axis=0).astype(np.float32)
+    if cm.size == 0:
+        return None, 0.0, 0.0, 0.0, False
+
+    track = float(np.median(cm[-6:]))
+    # 满条：整条都是填充。用 230 的绝对下限，避免亮背景（空槽
+    # 也可能超过 200）被误判成满条；真正的白色填充在 230 以上。
+    full_width = _run_from_slot_start(body, 230.0,
+                                      min_rows=ADAPTIVE_MIN_ROWS)
+    if full_width >= FULL_MIN:
+        return None, track, float(np.median(cm)), float(np.median(cm)), True
+
+    # 全黑加载画面/纯色 UI 的列均值只有十几，Otsu 会把噪声切成两簇。
+    # 真正的费用条空槽有半透明底板，亮度不会这么低。
+    if track < 20.0:
+        return None, track, track, track, False
+
+    cut = _otsu_threshold(cm)
+    low = cm[cm <= cut]
+    high = cm[cm > cut]
+    if low.size == 0 or high.size == 0:
+        return None, track, track, track, False
+    lo = float(np.median(low))
+    hi = float(np.median(high))
+    if hi - lo < ADAPTIVE_MIN_GAP:
+        return None, track, lo, hi, False
+
+    # 两簇中点。夹在 lo/hi 之间，避免 Otsu 在噪声上切出极端值。
+    threshold = lo + 0.5 * (hi - lo)
+    threshold = max(lo + 2.0, min(hi - 2.0, threshold))
+    return threshold, track, lo, hi, False
+
+
+def _snap_fill_width(width: int) -> int:
+    """把阈值量到的宽度吸附到实测的 FILL_WIDTHS，容忍边缘 1~2px 抖动。"""
+    if width < 4:
+        return width
+    nearest = min(FILL_WIDTHS, key=lambda w: abs(w - width))
+    return nearest if abs(nearest - width) <= 2 else width
+
+
+def _adaptive_width(body: np.ndarray) -> int:
+    """双电平自适应阈值量宽度（背景亮暗自适应）。"""
+    threshold, _track, _lo, _hi, full = _adaptive_levels(body)
+    if full:
+        return BAR_X1 - BAR_X0
+    if threshold is None:
+        return 0
+    sub = body[:, BAR_X0:BAR_X1]
+    cols = (sub > threshold).sum(axis=0) >= ADAPTIVE_MIN_ROWS
+    n = len(cols)
+    start = None
+    for i in range(min(3, n)):
+        if cols[i]:
+            start = i
+            break
+    if start is None:
+        return 0
+    end = start
+    while end + 1 < n and cols[end + 1]:
+        end += 1
+    return _snap_fill_width(end + 1)
 
 
 def classify_frame(gray: np.ndarray) -> BarVisual:
-    """输入完整客户区灰度图（1920×1080），背景自适应。"""
-    body = gray[BAR_Y0:BAR_Y1, :]
-    ref = float(body[:, REF_X0:REF_X1].mean())
-    cap = float(body[:, CAP_X0:CAP_X1].mean())
-    cap_diff = cap - ref
-
-    # 1) 先判整条纯白：填充是饱和白 255；空槽即使背景再亮也到不了连续 178 列 >200
-    full_width = _run_from_slot_start(body, 200)
-    if full_width >= FULL_MIN:
-        return BarVisual(cap_diff, full_width, 30, "full")
-
-    # 2) 普通填充：阈值跟着空槽亮度走（背景亮则阈值抬高），下限 200
-    track = _track_level(body)
-    threshold = max(200.0, track + 60.0)
-    width = _run_from_slot_start(body, threshold)
-
+    """输入完整客户区灰度图（1920×1080），双电平自适应阈值。"""
+    width, cap_bright, cap_diff = measure_bar(gray)
+    if width >= FULL_MIN:
+        return BarVisual(cap_diff, 180, 30, "full")
     if width >= 4:
-        idx = min(range(len(FILL_WIDTHS)), key=lambda i: abs(FILL_WIDTHS[i] - width))
+        idx = min(range(len(FILL_WIDTHS)),
+                  key=lambda i: abs(FILL_WIDTHS[i] - width))
         return BarVisual(cap_diff, width, idx + 2, "fill")
     if cap_diff < CAP_DARK:
         return BarVisual(cap_diff, width, 0, "0/30")
@@ -200,41 +290,40 @@ def looks_like_start_screen(gray: np.ndarray, threshold: float = 0.55) -> bool:
 
 
 def looks_like_cost_bar(gray: np.ndarray) -> bool:
-    """这一帧像不像战斗里的费用条（用来等开局/防止在别界面起锚）。"""
+    """这一帧像不像战斗里的费用条（用来等开局/防止在别界面起锚）。
+
+    不再假设空槽一定是 40~140 的深灰：半透明条在亮背景上会整体变亮。
+    用最右 6 列的中位数做空槽参考，范围放宽；编队/加载界面由
+    looks_like_start_screen 和 HUD 按钮另外兜底。
+    """
     body = gray[BAR_Y0:BAR_Y1, :]
     if body.shape[0] < 6:
         return False
     v = classify_frame(gray)
     if v.kind == "full":
         return True
-    # 战斗里的空槽是 40~140 的深灰；加载/编队界面的底图通常更暗或更亮
-    cm = body[:, BAR_X0:BAR_X1].mean(axis=0)
-    track = float(np.min(cm[-25:])) if cm.size else 0.0
-    if not (40.0 <= track <= 140.0):
+    track = _track_level(body)
+    if not (25.0 <= track <= 235.0):
         return False
     right = body[:, BAR_X1 - 6:BAR_X1]
-    return (25.0 <= float(right.mean()) <= 160.0
-            and float(right.std()) < 25.0)
+    return (25.0 <= float(right.mean()) <= 240.0
+            and float(right.std()) < 35.0)
 
 
 def measure_bar(gray: np.ndarray):
     """返回 (width, cap_bright, cap_diff)。
 
-    宽度用“从槽左端开始的连续亮段”，阈值跟着空槽亮度走（背景自适应），
-    和 fp24 模型校准过（模型宽 - 1）。
+    宽度用“从槽左端开始的连续亮段”；阈值由空槽/填充两簇的中位数动态
+    给出（双电平自适应），不再写死 200 / track+60。实测宽度会吸附到
+    FILL_WIDTHS，容忍边缘 1~2px 抖动。
     """
     body = gray[BAR_Y0:BAR_Y1, :]
+    if body.size == 0:
+        return 0, False, 0.0
     ref = float(body[:, REF_X0:REF_X1].mean())
     cap = float(body[:, CAP_X0:CAP_X1].mean())
     cap_diff = cap - ref
-    if body.size == 0:
-        return 0, False, cap_diff
-    full = _run_from_slot_start(body, 200.0)
-    if full >= FULL_MIN:
-        return full, cap_diff >= CAP_DARK, cap_diff
-    track = _track_level(body)
-    threshold = max(200.0, track + 60.0)
-    width = _run_from_slot_start(body, threshold)
+    width = _adaptive_width(body)
     return width, cap_diff >= CAP_DARK, cap_diff
 
 
@@ -243,16 +332,26 @@ class WAAFrameCounter:
 
     每个逻辑帧 acc += speed；acc + eps >= required 时回一费并 acc -= required。
     宽度 = round(1.03892×180×phase − 7.0056) + 1（再转成实测量法，见 cost_model）。
-    每次采样从当前累加器向前模拟 0..MAX_JUMP 帧，取第一个对得上的状态：
+    每次采样从当前累加器向前模拟 0..窗口 帧，取第一个对得上的状态：
       - 状态没变 = 同一游戏帧的重复采样，不涨帧（暂停时正好冻结）
       - 向前 k 帧 = 中间漏采了 k 帧，补 k
-      - 都对不上 = 误判，冻结这一帧
+      - 都对不上 = 误判，冻结这一帧；连续失配则重新对齐状态
+    窗口不再是固定 12 帧：按两次采样的真实间隔估（见 _jump_limit），
+    抓屏卡顿漏采 20 帧也能补回来；跨过整圈无法反推时明确报不可用。
     局内负费（费用数字左边有减号）时 speed 从 SCALE//30 切成 SCALE//60，
-    累加器/相位原样保留，不重新起锚。
+    累加器/相位原样保留，不重新起锚；减号要连续两帧都读到才算数。
     """
 
     MAX_JUMP = 12
     MATCH_TOL = 1
+    # 抓屏一卡就会漏采十几帧，固定 12 帧窗口一旦跨不过去，后面每一拍都跨
+    # 不过去，帧号永久冻结。窗口按两次采样的真实间隔放大（游戏最高 2 倍速
+    # = 60 帧/秒），再夹在“一个回费周期以内”，保证同一宽度在窗口里只出现
+    # 一次、不会吸到错误相位。
+    MAX_JUMP_CAP = 120
+    FRAME_RATE_MAX = 60.0
+    FAIL_RELOCK_COUNT = 3     # 连续失配这么多拍就重新对齐状态（帧号不退）
+    NEG_CONFIRM_FRAMES = 2    # 负号要连续这么多帧都读到才算数
 
     def __init__(self, rate_percent: float = 100.0,
                  max_frames: int = 200000,
@@ -298,6 +397,10 @@ class WAAFrameCounter:
         self._need_anchor = True
         self._t0 = time.perf_counter()
         self._n = 0
+        self._last_update_t: float | None = None
+        self._fail_streak = 0
+        self._neg_pending: bool | None = None
+        self._neg_hits = 0
         self._csv_file = None
         self._csv_writer = None
 
@@ -343,6 +446,10 @@ class WAAFrameCounter:
         self.last = None
         self.warn = ""
         self._t0 = time.perf_counter()
+        self._last_update_t = None
+        self._fail_streak = 0
+        self._neg_pending = None
+        self._neg_hits = 0
 
     def resync(self) -> None:
         """下一个视觉状态重新对齐，帧号保持当前值。"""
@@ -364,6 +471,9 @@ class WAAFrameCounter:
             self.uncertainty = max(0, self.uncertainty - n)
             self.last_delta = n
             self.warn = ""
+            # 盲步进已经把这段时间算进帧号了，下一次视觉采样不能再用
+            # 这段 dt 去放大搜索窗口/判漏采。
+            self._last_update_t = time.perf_counter()
         return self.frame
 
     def set_initial_frame(self, frame: int) -> None:
@@ -482,13 +592,15 @@ class WAAFrameCounter:
             print(f"[rate] 自动切换 {old:g}% -> {rate:g}%"
                   f"{'（负费）' if negative else ''}")
 
-    def _best_candidate(self, width: int, cap_bright: bool, negative: bool):
+    def _best_candidate(self, width: int, cap_bright: bool, negative: bool,
+                        limit: int | None = None):
         """当前档对不上时，在候选档里找误差最小的一个。"""
+        win = self.MAX_JUMP if limit is None else int(limit)
         best = None
         for rate, normal, speed in self._candidate_speeds(negative):
             if speed == self.speed:
                 continue
-            found = self._search(width, cap_bright, self.MAX_JUMP, speed,
+            found = self._search(width, cap_bright, win, speed,
                                  return_error=True)
             if found is None:
                 continue
@@ -581,7 +693,67 @@ class WAAFrameCounter:
         v.neg = self.neg
         v.uncertainty = self.uncertainty
 
+    def _jump_limit(self, dt: float | None, speed: int) -> int:
+        """这一拍最多向前搜多少帧。
+
+        抓屏卡顿时 dt 会到几百毫秒，固定 12 帧根本跨不过去；按
+        dt × 60（游戏最高 2 倍速）估需要走的帧数。上限卡在一个回费
+        周期以内，避免窗口里出现两个同宽状态、吸到上一圈。
+        """
+        period = self._period(speed)
+        cap = self.MAX_JUMP_CAP
+        if period > 1:
+            cap = min(cap, period - 1)
+        cap = max(self.MAX_JUMP, cap)
+        if dt is None or dt <= 0.0:
+            return min(self.MAX_JUMP, cap)
+        est = int(math.ceil(dt * self.FRAME_RATE_MAX)) + 2
+        return max(self.MAX_JUMP, min(est, cap))
+
+    def _gap_ambiguous(self, dt: float | None, k: int, limit: int,
+                       speed: int) -> bool:
+        """匹配到了，但真实漏采可能比 k 多整整几圈。
+
+        条宽每圈重复：漏采 72 帧和 12 帧画出来一模一样。用采样间隔
+        估一个“可能走了多少帧”，和 k 差出接近一圈就判不可区分。
+        游戏暂停时 k=0、画面本来就不动，不会误报。
+        已知盲区：正好漏掉整一圈（30 帧）时 k=0，和“暂停”在画面上完全
+        一样，这里按暂停处理（宁可少报，也不凭猜多涨帧）。
+        """
+        if dt is None or dt <= 0.0 or k <= 1:
+            return False
+        period = self._period(speed)
+        if period <= 1:
+            return False
+        est = int(math.ceil(dt * self.FRAME_RATE_MAX)) + 2
+        if est <= limit:
+            return False
+        return (est - k) >= period - 2
+
+    def _confirmed_neg(self, neg_obs: bool | None) -> bool | None:
+        """负号连续两帧都读到才认。
+
+        费用数字左边那条减号横杠和数字笔画只差几像素，亮背景/低对比度
+        下会单帧误判；一旦误判就把回费速度砍半，帧号直接翻倍。真实负费
+        会一直挂着，两帧确认不会漏。
+        """
+        if neg_obs is None:
+            return None
+        obs = bool(neg_obs)
+        if self._neg_pending is not None and obs == self._neg_pending:
+            self._neg_hits += 1
+        else:
+            self._neg_pending = obs
+            self._neg_hits = 1
+        if self._neg_hits >= self.NEG_CONFIRM_FRAMES:
+            return obs
+        return None
+
     def update(self, gray: np.ndarray) -> BarVisual:
+        now = time.perf_counter()
+        dt = (None if self._last_update_t is None
+              else now - self._last_update_t)
+        self._last_update_t = now
         width, cap_bright, cap_diff = measure_bar(gray)
         if width >= FULL_MIN:
             kind = "full"
@@ -602,6 +774,8 @@ class WAAFrameCounter:
 
         neg_obs = (self.neg_override if self.neg_override is not None
                    else read_sign(gray))
+        # 单帧负号有可能是把数字笔画看成长横杠，必须连续两帧才算。
+        neg_obs = self._confirmed_neg(neg_obs)
         # 负费固定按当前速度 ÷ 2；不再要求轴里额外声明“负费档”。
         self._feed_rate_samples(width, cap_bright, neg_obs)
 
@@ -642,6 +816,7 @@ class WAAFrameCounter:
             self.since = since
             self.uncertainty = unc
             self._need_anchor = False
+            self._fail_streak = 0
             self.warn = ""
             self.last_delta = 0
             self._set_visual(v, since, speed)
@@ -654,18 +829,20 @@ class WAAFrameCounter:
         # 速度做兜底。这不是“负费检测延迟”，只是画面更新顺序。
         use_neg = self.neg if neg_obs is None else bool(neg_obs)
         switched = False
-        found = self._search(width, cap_bright, self.MAX_JUMP, self.speed,
+        limit = self._jump_limit(dt, self.speed)
+        found = self._search(width, cap_bright, limit, self.speed,
                              return_error=True)
         if found is None and neg_obs is not None and bool(neg_obs) != self.neg:
             alt_speed = self.neg_speed if neg_obs else self.normal_speed
             if alt_speed != self.speed:
-                found = self._search(width, cap_bright, self.MAX_JUMP,
+                found = self._search(width, cap_bright,
+                                     self._jump_limit(dt, alt_speed),
                                      alt_speed, return_error=True)
                 if found is not None:
                     self._apply_rate(self.rate_percent, use_neg)
                     switched = True
         if found is None and self.auto_detect:
-            best = self._best_candidate(width, cap_bright, use_neg)
+            best = self._best_candidate(width, cap_bright, use_neg, limit)
             if best is not None:
                 rate, _normal, _speed, candidate_found = best
                 if self._confirm_candidate(rate):
@@ -682,9 +859,14 @@ class WAAFrameCounter:
                     return v
         if found is None:
             self._reset_pending()
+            self._fail_streak += 1
+            if self._fail_streak >= self.FAIL_RELOCK_COUNT:
+                # 一直对不上（条被遮、画面切换）：别死锁在这里，下一帧按
+                # 一整圈重新找相位。帧号不退，只是不再继续涨。
+                self._need_anchor = True
             self.warn = (
                 f"费用条匹配失败（width={width}）：帧号暂时冻结；"
-                "常见原因是费用条连续 12 帧以上未变化或被遮挡")
+                f"窗口 {limit} 帧内没有对得上的状态（条被遮挡或画面切换）")
             self.last_delta = 0
             self.uncertainty = 0
             self._set_visual(v, self.since, self.speed)
@@ -693,7 +875,22 @@ class WAAFrameCounter:
             return v
 
         k, acc, since, unc, _err = found
+        if self._gap_ambiguous(dt, k, limit, self.speed):
+            # 条宽每圈重复一次：真实漏采可能比 k 多整整几圈，光看画面对不上。
+            # 不猜（猜错整轴帧号全偏），报“不可用”并重新对齐。
+            self._reset_pending()
+            self._need_anchor = True
+            self.warn = (
+                f"漏采 {dt * 1000:.0f}ms 可能超过一个回费周期：无法唯一反推帧数，"
+                f"帧号冻结在 {self.frame}；请 resync 后重跑")
+            self.last_delta = 0
+            self.uncertainty = 0
+            self._set_visual(v, self.since, self.speed)
+            self._log(v, 0)
+            self.last = v
+            return v
         self._reset_pending()
+        self._fail_streak = 0
         self.acc = acc
         self.since = since
         self.uncertainty = unc
