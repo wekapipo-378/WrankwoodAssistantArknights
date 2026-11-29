@@ -19,7 +19,7 @@ import cv2
 
 from .buttons import read_buttons
 from .cost_model import EPS, SCALE, SPEED
-from .frame_counter import (WAAFrameCounter, BarVisual, BAR_Y0, BAR_Y1,
+from .frame_counter import (WAAFrameCounter, BarVisual, bar_body,
                             looks_like_cost_bar, looks_like_start_screen,
                             normalize_frame)
 
@@ -228,7 +228,7 @@ class WAACounter:
         # 真正战斗中的暂停/运行图标或子弹时间才是可靠信号。
         hud_visible = bool(not start_screen and st is not None and (
             st.pause_drawn or st.bullet or st.running is not None))
-        body = gray[BAR_Y0:BAR_Y1, :]
+        body = bar_body(gray)
         bar_has_detail = (body.size > 0
                           and float(body.max()) - float(body.min()) >= 5.0)
         # 纯色加载画面可能被 looks_like_cost_bar 误判；只用于“离开战斗”判断，

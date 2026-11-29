@@ -52,19 +52,50 @@ CAP_DARK = 5.0        # 条帽-参考 < 5 → 0/30（前 10 秒的纯黑态）
 
 STANDARD_FRAME = (1920, 1080)
 
+# 最近一次 normalize_frame 的纵向缩放系数：底部锚定的 UI 在非 16:9 画面里
+# 会比 16:9 低/高一点，费用条 ROI 要按这个系数换算（16:9 恒等于 1.0）。
+_last_vscale = 1.0
+
 
 def normalize_frame(frame: np.ndarray) -> np.ndarray:
-    """16:9 其他分辨率 -> 1920×1080，固定像素 ROI 才能继续用。
+    """把游戏画面缩到 1920×1080，固定像素 ROI 才能继续用。
 
-    只在“客户区本身就是 16:9 游戏画面”时成立；UI 缩放必须 100%。
+    16:9 的任何分辨率都是纯缩放；16:10 时下面这块要配合 bar_rows()：
+    UI 是按宽度缩放 + 上下贴边排的，底部元素在归一化图里会整体下移。
     """
+    global _last_vscale
     if frame is None:
         return frame
     h, w = frame.shape[:2]
     if w == STANDARD_FRAME[0] and h == STANDARD_FRAME[1]:
+        _last_vscale = 1.0
         return frame
+    # (W/1920)·(1080/H)：16:9 恒为 1；2560x1600 时约 0.9
+    _last_vscale = (w / float(STANDARD_FRAME[0])) * (1080.0 / h)
     interp = cv2.INTER_AREA if w > STANDARD_FRAME[0] else cv2.INTER_CUBIC
     return cv2.resize(frame, STANDARD_FRAME, interpolation=interp)
+
+
+def bar_rows(margin: int = 2) -> tuple[int, int]:
+    """费用条在 1920×1080 归一化图里的行范围。
+
+    费用条贴着画面底部：16:9 实测 811~817；2560×1600 实测 838~843
+    （271 的底部距离 ×0.9）。按底部锚点换算，16:9 原样返回。
+    """
+    k = _last_vscale
+    if abs(k - 1.0) < 1e-3:
+        return BAR_Y0, BAR_Y1
+    h = STANDARD_FRAME[1]
+    y0 = h - (h - BAR_Y0) * k
+    y1 = h - (h - BAR_Y1) * k
+    return (max(0, int(round(y0)) - margin),
+            min(h, int(round(y1)) + margin))
+
+
+def bar_body(gray: np.ndarray) -> np.ndarray:
+    """取费用条那一行带（已按画面比例换算过位置）。"""
+    y0, y1 = bar_rows()
+    return gray[y0:y1, :]
 
 
 @dataclass
@@ -294,9 +325,10 @@ def looks_like_cost_bar(gray: np.ndarray) -> bool:
 
     不再假设空槽一定是 40~140 的深灰：半透明条在亮背景上会整体变亮。
     用最右 6 列的中位数做空槽参考，范围放宽；编队/加载界面由
-    looks_like_start_screen 和 HUD 按钮另外兜底。
+    looks_like_start_screen 和 HUD 按钮另外兜底。16:10 画面用 bar_body
+    按底部锚点换算行范围。
     """
-    body = gray[BAR_Y0:BAR_Y1, :]
+    body = bar_body(gray)
     if body.shape[0] < 6:
         return False
     v = classify_frame(gray)
@@ -317,7 +349,7 @@ def measure_bar(gray: np.ndarray):
     给出（双电平自适应），不再写死 200 / track+60。实测宽度会吸附到
     FILL_WIDTHS，容忍边缘 1~2px 抖动。
     """
-    body = gray[BAR_Y0:BAR_Y1, :]
+    body = bar_body(gray)
     if body.size == 0:
         return 0, False, 0.0
     ref = float(body[:, REF_X0:REF_X1].mean())

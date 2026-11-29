@@ -26,7 +26,8 @@ from .axis import Axis, AxisAction, read_axis
 from .capture_stream import CaptureStream
 from .send_input import key_down, key_up
 from .touch_input import TouchDevice
-from .vision import locate_avatar, operator_cards, rightmost_card_info
+from .vision import (locate_avatar, operator_cards, rightmost_card_info,
+                     to_frame_ratio)
 from .excel_sort import (FormulaRewriteError, collect_formula_rewrites,
                          compute_row_map)
 
@@ -226,12 +227,66 @@ class Executor:
 
         from .capture import client_rect
         self.client_left, self.client_top, self.cw, self.ch = client_rect(hwnd)
+        # 坐标基准不能只在 load 时取一次：游戏窗口被缩放/拖动（全屏切成窗口、
+        # 点“开始行动”时 SW_RESTORE 把最大化还原等）之后，旧基准会让所有
+        # 点击整体偏移——现象就是“点不到干员/暂停键，鼠标偏右”。
+        self._geom_t = 0.0
+        self._check_aspect()
         self._last_running: bool | None = None
         self._last_icon_score = 0.0
 
     # ---- 坐标 ----
+    def _check_aspect(self) -> None:
+        """16:9 / 16:10 都支持：地图投影按实际宽高比重算。"""
+        ratio = self.cw / max(1, self.ch)
+        if ratio < 1.55 or ratio > 1.85:
+            print(f"WARNING: 识别区域 {self.cw}x{self.ch}（比例 {ratio:.3f}）"
+                  "超出 16:9~16:10 范围，按钮/费用条 ROI 可能对不上")
+
+    def _refresh_geometry(self, force: bool = False,
+                          min_gap: float = 0.3) -> None:
+        now = time.time()
+        if not force and now - getattr(self, "_geom_t", 0.0) < min_gap:
+            return
+        self._geom_t = now
+        try:
+            from .capture import client_rect
+            left, top, cw, ch = client_rect(self.hwnd)
+        except Exception:
+            return
+        # 16:10 全屏时游戏是 16:9 内容 + 上下黑边：抓帧已经裁到内容区，
+        # 点击也必须落在同一块内容区上，否则会整体偏下。
+        rect = getattr(self.stream, "content_rect", None)
+        if rect:
+            x0, y0, fw, fh = rect
+            if 0 <= x0 < cw and 0 <= y0 < ch and fw >= 32 and fh >= 18:
+                left, top, cw, ch = left + x0, top + y0, fw, fh
+        if (left, top, cw, ch) == (self.client_left, self.client_top,
+                                   self.cw, self.ch):
+            return
+        print(f"  [geometry] 识别/点击区域变化：{self.cw}x{self.ch}"
+              f" @({self.client_left},{self.client_top}) -> {cw}x{ch}"
+              f" @({left},{top})，点击坐标已跟随")
+        self.client_left, self.client_top, self.cw, self.ch = (
+            left, top, cw, ch)
+        self._check_aspect()
+
     def screen(self, rx: float, ry: float) -> tuple[int, int]:
+        self._refresh_geometry()
         return self.client_left + int(rx * self.cw), self.client_top + int(ry * self.ch)
+
+    def _deploy_card_point(self) -> tuple[int, int]:
+        """最右待部署卡的固定点击点。
+
+        DEPLOY_CARD_RATIO 是按 16:9 标的；卡行贴着画面底部，16:10 下
+        实际位置比 9/10 更低，不换算会点在卡片上沿。和费用条一样按
+        底部锚点换算。
+        """
+        rx, ry = DEPLOY_CARD_RATIO
+        k = (self.cw / 1920.0) * (1080.0 / self.ch) if self.ch else 1.0
+        if abs(k - 1.0) > 1e-3:
+            ry = 1 - (1 - ry) * k
+        return self.screen(rx, ry)
 
     # ---- 帧 ----
     def current_frame(self) -> int:
@@ -655,7 +710,8 @@ class Executor:
         if card is None:
             return None, None
         ax, ay = card["avatar_center"]
-        pt = self.screen(ax / 1280.0, ay / 720.0)
+        rx, ry = to_frame_ratio(ax, ay, frame)
+        pt = self.screen(rx, ry)
         return pt, card
 
     def _click_fixed_deploy_card(self) -> bool:
@@ -664,11 +720,61 @@ class Executor:
         待部署卡行是右对齐的，最右那张一直落在这个固定比例上，
         所以没必要去找“最右卡”。找卡反而会被选中态/动画骗到右数第二张。
         """
-        pt = self.screen(*DEPLOY_CARD_RATIO)
+        pt = self._deploy_card_point()
         self._dbg(f"  deploy card 固定点 ({pt[0]},{pt[1]})")
         self._last_deploy_card_screen = pt
         self.touch.click(*pt, hold_ms=30)
         return True
+
+    def _save_card_miss(self, frame, oper: str) -> None:
+        """找不到待部署卡时存一张现场图，方便事后看是灰卡、选中态还是没了。"""
+        try:
+            safe = "".join(
+                ch if (ch.isascii() and (ch.isalnum() or ch in "-_")) else "_"
+                for ch in (oper or "oper"))
+            os.makedirs("out", exist_ok=True)
+            path = os.path.join(
+                "out", f"card_miss_{self.current_frame()}_{safe}.png")
+            ok, buf = cv2.imencode(".png", frame)
+            if ok:
+                buf.tofile(path)
+                print(f"  已保存找不到卡的截图：{path}")
+        except Exception:
+            pass
+
+    def _target_at_rightmost(self, oper: str, tries: int = 3) -> bool:
+        """目标干员的卡是不是就在"最右卡"那个位置。
+
+        进子弹那一下点的是最右卡；如果目标就是它，点完这张卡就被拿在
+        手里、从卡行里消失，后面 locate_avatar 只会拿剩下的卡去凑，得到
+        0.6 左右的误配（2026-11-27 日志里的“最高卡片匹配 0.608”）。
+        这种情况直接用手里的卡，不用再找。
+
+        暂停落点刚到时画面还在压暗过渡，认不出来就重试两次；游戏是停着的，
+        重试不会丢帧。
+        """
+        fx, fy = self._deploy_card_point()
+        for i in range(max(1, tries)):
+            frame = self.stream.latest()
+            if frame is None:
+                return False
+            try:
+                ax, ay, score = locate_avatar(frame, oper)
+            except RuntimeError:
+                time.sleep(0.08)
+                continue
+            if score < 0.85:
+                time.sleep(0.08)
+                continue
+            px, py = self.screen(ax, ay)
+            # 卡间距约 0.06·宽，容差取 0.035·宽：够容下居中偏差，又不会误认到隔壁
+            hit = (abs(px - fx) <= max(6, int(0.035 * self.cw))
+                   and abs(py - fy) <= max(6, int(0.05 * self.ch)))
+            if hit:
+                self._dbg(f"  {oper} 在最右卡位置 (score={score:.3f})")
+                return True
+            return False
+        return False
 
     def _click_rightmost_deploy_card(self) -> bool:
         """旗标找最右待部署卡并点击（固定点失败时才用）。"""
@@ -1608,6 +1714,8 @@ class Executor:
 
         # 用户流程：提前暂停 → 点待部署区最右边的卡进入子弹时间
         # → AFA“前进 166ms”到部署帧 → 再选中目标干员拖到格子。
+        # 进子弹前先认一下：目标是不是就是最右那张（是的话点完卡就在手里了）。
+        target_in_hand = self._target_at_rightmost(action.oper)
         self._click_rightmost_deploy_card()
         time.sleep(0.25)
         self._dbg(f"  enter bullet frame={self.current_frame()} "
@@ -1649,6 +1757,8 @@ class Executor:
             # F6 暂停可能让游戏退出 bullet；重新进一次子弹再拖。
             if self.bullet_state() is not True:
                 self._dbg("  bullet lost before target; re-enter by right card")
+                # 点之前先判断（点完这张卡就不在卡行里了）
+                target_in_hand = self._target_at_rightmost(action.oper)
                 if not self._enter_bullet_by_card():
                     print("  WARNING: 重新进子弹失败，判定部署未成功")
                     return None
@@ -1656,26 +1766,42 @@ class Executor:
             frame = self.stream.latest()
             if frame is None:
                 raise RuntimeError("没有抓屏帧")
-            ax, ay, score = locate_avatar(frame, action.oper)
-            self._dbg(f"  avatar {action.oper} at ({ax:.3f},{ay:.3f}) "
-                      f"score={score:.3f}")
-            card = self.screen(ax, ay)
-            self.touch.click(*card)
-            self.selected_oper = action.oper
-            if self._sleep_or_f6(0.3):
-                self._manual_hold()
-                continue
-            # 选中后待部署区会滚动，卡片位置会变；必须重新找一次，
-            # 否则会从旧位置抓起相邻干员（prts-plus 也在这里重新 locate）。
-            try:
-                frame = self.stream.latest()
-                if frame is not None:
+            picked_in_hand = False
+            hand_pt = getattr(self, "_last_deploy_card_screen", None)
+            if target_in_hand and hand_pt is not None:
+                # 进子弹那一下已经把这张卡拿在手里了，卡行里没有它，
+                # 再 locate 只会误配（0.608）。直接用手里卡的位置。
+                card = hand_pt
+                self.selected_oper = action.oper
+                picked_in_hand = True
+                self._dbg(f"  deploy: {action.oper} 就是最右卡，已在手里，"
+                          f"用进子弹点 {card}")
+            else:
+                try:
                     ax, ay, score = locate_avatar(frame, action.oper)
-                    self._dbg(f"  avatar after select at ({ax:.3f},{ay:.3f}) "
-                              f"score={score:.3f}")
-                    card = self.screen(ax, ay)
-            except RuntimeError as exc:
-                print(f"  WARNING: 选中后找不到头像，沿用旧位置: {exc}")
+                except RuntimeError:
+                    self._save_card_miss(frame, action.oper)
+                    raise
+                self._dbg(f"  avatar {action.oper} at ({ax:.3f},{ay:.3f}) "
+                          f"score={score:.3f}")
+                card = self.screen(ax, ay)
+                self.touch.click(*card)
+                self.selected_oper = action.oper
+            if not picked_in_hand:
+                if self._sleep_or_f6(0.3):
+                    self._manual_hold()
+                    continue
+                # 选中后待部署区会滚动，卡片位置会变；必须重新找一次，
+                # 否则会从旧位置抓起相邻干员（prts-plus 也在这里重新 locate）。
+                try:
+                    frame = self.stream.latest()
+                    if frame is not None:
+                        ax, ay, score = locate_avatar(frame, action.oper)
+                        self._dbg(f"  avatar after select at ({ax:.3f},{ay:.3f}) "
+                                  f"score={score:.3f}")
+                        card = self.screen(ax, ay)
+                except RuntimeError as exc:
+                    print(f"  WARNING: 选中后找不到头像，沿用旧位置: {exc}")
             if self.manual_pause.is_set():
                 self._manual_hold()
                 continue
@@ -1688,6 +1814,8 @@ class Executor:
             # 镜头旋转需要约 0.3s；旋转途中落点会偏一格。
             if self._drag_card_to_tile(card, middle, drop):
                 self._manual_hold()
+                # F6 打断后卡片可能已经回行，别再用"手里卡"的位置
+                target_in_hand = False
                 continue
 
             # 从这里开始已经放到目标格：F6 要按“取消子弹/回拖”处理，
@@ -2139,9 +2267,15 @@ class Executor:
             self._dbg("  bullet entry: 已在子弹时间，跳过")
             return True
         self.phase = "进入子弹时间"
+        # 点之前先判断：目标如果就是最右那张，点下去它会被"拿在手里"、
+        # 从卡行消失，后面 locate_avatar 只能拿剩下的卡去凑，得到 0.6 的误配
+        # （2026-11-27 两轮日志里的“最高卡片匹配 0.608”）。
+        self._entry_card_is_target = bool(
+            action is not None and getattr(action, "kind", "") == "部署"
+            and self._target_at_rightmost(action.oper))
         # 先点固定点（卡片行右对齐，最右那张一直在这儿），不做任何识别：
         # 识别会在卡被选中/动画时退到右数第二张，点下去把选中切走。
-        fixed = self.screen(*DEPLOY_CARD_RATIO)
+        fixed = self._deploy_card_point()
         self._dbg(f"  bullet entry: 固定卡片点 {fixed}")
         self._last_deploy_card_screen = fixed
         self.touch.click(*fixed, hold_ms=30)
@@ -2188,6 +2322,13 @@ class Executor:
                 return True
             if self.is_running_icon():
                 self.pause()
+        # 上面全失败：多半是上一个动作留下了"单位选中"面板，点空地收掉再试一次。
+        self._deselect_unit()
+        if self.bullet_state() is not True:
+            self._click_fixed_deploy_card()
+            if self._wait_bullet(True, BULLET_CONFIRM):
+                self._bullet_entry_card_screen = self._last_deploy_card_screen
+                return True
         print("  WARNING: 所有入口都没进入子弹时间")
         return False
 
@@ -2348,6 +2489,7 @@ class Executor:
         self._raise_if_stop()
         self.phase = f"等待目标帧 {target}"
         self._bullet_entry_card_screen = None
+        self._entry_card_is_target = False
         cur = self.current_frame()
         # 计数器回零/重开保护：单次 run 里帧号正常只增不减，倒退上百帧
         # 只可能是离开战斗或重开。以前会从 0 一路步进到上千帧，白跑几分钟。
@@ -2484,7 +2626,7 @@ class Executor:
         return False
 
     def _target_card_present(self, oper: str) -> bool | None:
-        """目标卡是否还在待部署区；None=这一帧没抓到/识别异常。"""
+        """目标卡是否还在待部署区；None=这一帧看不到卡行/识别异常。"""
         frame = self.stream.latest()
         if frame is None:
             return None
@@ -2492,6 +2634,14 @@ class Executor:
             locate_avatar(frame, oper)
             return True
         except RuntimeError:
+            # 卡行本身看不见（部署视角/朝向箭头/过场遮住）时，认不出不代表
+            # 卡没了。2026-11-27 12:14 那轮“deployed 斑点 frame=30”就是这么
+            # 假成功的：部署视角把卡行挡了 2 秒，连续 3 次认不出 → 判成已消耗。
+            try:
+                if not operator_cards(frame):
+                    return None
+            except Exception:
+                return None
             return False
         except Exception as exc:
             print(f"  WARNING: 部署后检查目标卡失败：{exc!r}")
@@ -2507,19 +2657,39 @@ class Executor:
         except Exception:
             return None
 
+    def _count_cards(self) -> int | None:
+        """当前待部署区能认出几张卡；卡行看不见时返回 None。"""
+        frame = self.stream.latest()
+        if frame is None:
+            return None
+        try:
+            return len(operator_cards(frame))
+        except Exception:
+            return None
+
     def _card_gone_stable(self, oper: str, misses: int = 3,
-                          timeout: float = 0.9) -> bool:
+                          timeout: float = 0.9,
+                          cards_before: int | None = None) -> bool:
         """连续 `misses` 次都认不出目标卡，才认为它真的没了。
 
         单次 `locate_avatar` 会偶发认不出（卡片行滚动、朝向界面变暗、
-        卡片被选中的瞬间），一次 False 就下结论会把“没放上去”判成成功
-        （30 帧那次就是）。
+        卡片被选中的瞬间），一次 False 就下结论会把“没放上去”判成成功。
+
+        再加一道数量校验：部署前认到 N 张，成功后应该只剩 N-1 张。
+        只在卡行看得见时比较——费用不够时卡点不动，拖拽会把卡行
+        滚走，目标卡“消失”其实是滚出视野（2026-11-27 30 帧就是这么
+        假成功的）。
         """
         deadline = time.perf_counter() + timeout
         streak = 0
         while True:
             present = self._target_card_present(oper)
-            if present is False:
+            gone = present is False
+            if gone and cards_before:
+                now = self._count_cards()
+                if now is not None and now >= cards_before:
+                    gone = False      # 数量没变少：卡还在，只是认不到/滚走了
+            if gone:
                 streak += 1
                 if streak >= misses:
                     return True
@@ -2530,9 +2700,11 @@ class Executor:
             time.sleep(0.12)
 
     def _wait_target_card_consumed(self, oper: str,
-                                   timeout: float = 0.6) -> bool:
+                                   timeout: float = 0.6,
+                                   cards_before: int | None = None) -> bool:
         """部署后确认目标卡已经从待部署区消失（连续多次认不出才算）。"""
-        if self._card_gone_stable(oper, misses=3, timeout=timeout):
+        if self._card_gone_stable(oper, misses=3, timeout=timeout,
+                                  cards_before=cards_before):
             print(f"  部署验证：{oper} 的待部署卡已消失")
             return True
         if self._target_card_present(oper) is True:
@@ -2540,6 +2712,36 @@ class Executor:
         else:
             print(f"  WARNING: 部署后无法确认 {oper} 的待部署卡状态")
         return False
+
+    def _neutral_map_point(self) -> tuple[int, int]:
+        """挑一个离所有已部署单位都远的空地，用来取消选中。"""
+        cands = [(0.5, 0.22), (0.18, 0.45), (0.82, 0.45),
+                 (0.5, 0.72), (0.25, 0.30), (0.75, 0.30)]
+        units = [r.get("view_front") for r in self.deployed_stack
+                 if r.get("view_front")]
+        if units:
+            def dist(c):
+                return min((c[0] - u[0]) ** 2 + (c[1] - u[1]) ** 2
+                           for u in units)
+            best = max(cands, key=dist)
+        else:
+            best = cands[0]
+        return self.screen(*best)
+
+    def _deselect_unit(self) -> None:
+        """把已选中干员的面板收掉。
+
+        游戏停着时点开一个已部署干员，会一直保持"选中"：视野锁在它身上、
+        显示攻击范围和 Q/E。不收掉的话，下一个动作点卡只是先把面板关掉，
+        进不了子弹——2026-11-27 12:26 那轮从 241 帧起全线失败就是这个。
+        """
+        if self.bullet_state() is True:
+            return          # 手里拿着卡时点地图会把卡放下，不能点
+        try:
+            self.touch.click(*self._neutral_map_point(), hold_ms=30)
+            time.sleep(0.12)
+        except Exception:
+            pass
 
     def _cancel_pending_deploy(self) -> None:
         """点掉卡在“选择朝向”界面上的半成品部署。
@@ -2602,42 +2804,65 @@ class Executor:
         while True:
             if self.manual_pause.is_set():
                 self._manual_hold()
-            try:
-                img = self.stream.latest()
-                ax, ay, score = locate_avatar(img, action.oper)
-            except Exception as e:
-                print(f"  WARNING: 找不到待部署卡: {e!r}")
-                return False, None
-            card = self.screen(ax, ay)
-            self._dbg(f"  avatar {action.oper} at ({ax:.3f},{ay:.3f}) "
-                      f"score={score:.3f} frame={self.current_frame()}")
-            # 进子弹时点的就是最右卡；如果目标正好是这张卡，它已经
-            # 选中了，再点一次会取消选中并退出子弹。
-            # 进子弹现在点的是固定点，和目标卡头像中心天然差几十像素，
-            # 容差要放宽到半个卡位以内（一个卡位约 0.09 屏宽）。
+            picked_in_hand = False
+            cards_before: int | None = None
             entry = self._bullet_entry_card_screen
-            already_selected = bool(
-                entry is not None
-                and abs(card[0] - entry[0]) <= int(0.05 * self.cw)
-                and abs(card[1] - entry[1]) <= int(0.06 * self.ch))
-            if already_selected:
-                self._dbg("  目标卡已是进入子弹时选中的卡，跳过重复点击")
-                time.sleep(0.05)
+            if self._entry_card_is_target and entry is not None:
+                # 进子弹那一下点的就是这张卡：它已经"拿在手里"、卡行里没有它，
+                # 再 locate_avatar 只会拿剩下的卡去凑（0.608）。直接用手里的位置拖。
+                card = entry
+                picked_in_hand = True
+                self._entry_card_is_target = False
+                self._dbg(f"  deploy: {action.oper} 就是进子弹的那张卡"
+                          f"（已在手里），用 {card}")
             else:
-                self.touch.click(*card)
-                time.sleep(CARD_CLICK_WAIT)
+                try:
+                    img = self.stream.latest()
+                    ax, ay, score = locate_avatar(img, action.oper)
+                except Exception as e:
+                    self._save_card_miss(self.stream.latest(), action.oper)
+                    print(f"  WARNING: 找不到待部署卡: {e!r}")
+                    return False, None
+                card = self.screen(ax, ay)
+                self._dbg(f"  avatar {action.oper} at ({ax:.3f},{ay:.3f}) "
+                          f"score={score:.3f} frame={self.current_frame()}")
+                # 进子弹时点的就是最右卡；如果目标正好是这张卡，它已经
+                # 选中了，再点一次会取消选中并退出子弹。
+                # 进子弹现在点的是固定点，和目标卡头像中心天然差几十像素，
+                # 容差要放宽到半个卡位以内（一个卡位约 0.09 屏宽）。
+                already_selected = bool(
+                    entry is not None
+                    and abs(card[0] - entry[0]) <= int(0.05 * self.cw)
+                    and abs(card[1] - entry[1]) <= int(0.06 * self.ch))
+                if already_selected:
+                    self._dbg("  目标卡已是进入子弹时选中的卡，跳过重复点击")
+                    time.sleep(0.05)
+                else:
+                    # 点之前数一下卡行有几张：成功后应该少一张。
+                    cards_before = self._count_cards()
+                    self.touch.click(*card)
+                    time.sleep(CARD_CLICK_WAIT)
             self._bullet_entry_card_screen = None
             self.selected_oper = action.oper
             if self.bullet_state() is not True:
                 if not self._enter_bullet_chain(action):
                     return False, None
-            # 选中后待部署区会滚动，重新找卡。
-            try:
-                img = self.stream.latest()
-                ax, ay, _ = locate_avatar(img, action.oper)
-                card = self.screen(ax, ay)
-            except Exception:
-                pass
+                # 重新进子弹可能抓的是别的卡（目标卡费用不够时最容易发生）：
+                # 目标卡还在行里就说明抓错了，别把别人放到目标格上。
+                if (action.oper
+                        and self._target_card_present(action.oper) is True):
+                    print("  WARNING: 进子弹后目标卡还在卡行里，说明抓错了卡；"
+                          "放弃本次部署")
+                    self._exit_bullet_chain()
+                    return False, None
+            if not picked_in_hand:
+                # 选中后待部署区会滚动，重新找卡。
+                try:
+                    img = self.stream.latest()
+                    ax, ay, _ = locate_avatar(img, action.oper)
+                    card = self.screen(ax, ay)
+                except Exception:
+                    pass
 
             tile = self.screen(*view)
             drop = (tile[0], tile[1] + int(0.02 * self.ch))
@@ -2695,7 +2920,8 @@ class Executor:
             # 必须先退出子弹再验证。卡还在手里（bullet=True）时，它的旗标
             # 本来就不存在，用“旗标找不到”判断“卡已消失”必然假阳性——
             # 30 帧那次费用不够、卡根本没放下去，却被判成部署成功。
-            if action.oper and not self._wait_target_card_consumed(action.oper):
+            if action.oper and not self._wait_target_card_consumed(
+                    action.oper, cards_before=cards_before):
                 self._save_deploy_fail(frame, action.oper, drop)
                 # 卡还在说明这半次放置没完成；如果游戏停在“选择朝向”界面，
                 # 必须先点掉“点击取消”，否则后面所有点击都会被它吃掉
@@ -2822,6 +3048,9 @@ class Executor:
             self._settle_paused()
         elif self.is_running_icon():
             self.pause(assume_running=True)
+        # 用完技能单位还处于选中态（视野锁在它身上）；不取消的话下一个
+        # 动作点卡只会关面板、进不了子弹。
+        self._deselect_unit()
         if ok and action.kind == "撤退" and action.oper:
             self.deployed_stack = [
                 r for r in self.deployed_stack
@@ -3070,6 +3299,9 @@ class Executor:
                 print("  停止请求：退出执行循环")
                 break
             cur = self.current_frame()
+            # 每圈都跟一下窗口几何（内部 0.3s 节流）：玩家中途拖窗口/改分辨率
+            # 之后，动作里的坐标必须按新客户区算。
+            self._refresh_geometry()
             # 已经越过区间的操作：启用的写 FALSE，禁用/空操作静默丢弃。
             for idx, action in list(pending):
                 if cur > action.end_frame:

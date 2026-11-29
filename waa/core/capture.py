@@ -63,8 +63,63 @@ def client_offset(hwnd: int) -> tuple[int, int]:
     return cl - wl, ct - wt
 
 
+def detect_content_rect(img: np.ndarray) -> tuple[int, int, int, int]:
+    """在一张窗口画面里找真正的 16:9 游戏内容区，去掉上下/左右黑边。
+
+    16:10（2560x1600 之类）全屏时，游戏通常是 16:9 居中 + 上下黑边；
+    也可能直接拉满（那就是 16:10 的“拉伸画面”）。这里只处理前者：
+    找到黑边就裁掉；找不到就原样返回，让 normalize_frame 把画面缩回
+    1920x1080（拉伸画面被等比还原，固定 ROI 仍然成立）。
+
+    返回 (x, y, w, h)，坐标相对传入的图像。
+    """
+    h, w = img.shape[:2]
+    if w <= 0 or h <= 0:
+        return 0, 0, max(w, 0), max(h, 0)
+    if abs(w / h - 16 / 9) <= 0.012:
+        return 0, 0, w, h          # 本来就是 16:9，不用找黑边
+
+    import cv2
+    sw = 192
+    sh = max(1, int(round(h * sw / w)))
+    small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    thr = 14                        # 黑边 max≈0；正常画面很少整行全黑
+    rows = np.flatnonzero(gray.max(axis=1) >= thr)
+    cols = np.flatnonzero(gray.max(axis=0) >= thr)
+    if rows.size == 0 or cols.size == 0:
+        return 0, 0, w, h
+
+    sx, sy = w / sw, h / sh
+    x0 = int(round(int(cols[0]) * sx))
+    y0 = int(round(int(rows[0]) * sy))
+    x1 = int(round((int(cols[-1]) + 1) * sx))
+    y1 = int(round((int(rows[-1]) + 1) * sy))
+    min_bar = max(4, int(0.004 * max(w, h)))
+    top, bottom = y0, h - y1
+    left, right = x0, w - x1
+    if max(top, bottom, left, right) < min_bar:
+        return 0, 0, w, h          # 没有黑边：拉伸画面，交给 normalize_frame
+
+    # 小图扫描只能给出“大概”的边界（1600 高差 1 行就是 13 像素），所以
+    # 用检测到的中心 + 另一个方向的实际尺寸，吸附成精确的 16:9。
+    if (top + bottom) >= (left + right):
+        ch = int(round(w * 9 / 16))       # 上下黑边：宽度是全宽
+        if 0 < ch <= h:
+            cy = (y0 + y1) // 2
+            y0 = max(0, min(h - ch, cy - ch // 2))
+            return 0, y0, w, ch
+    else:
+        cw = int(round(h * 16 / 9))       # 左右黑边：高度是全高
+        if 0 < cw <= w:
+            cx = (x0 + x1) // 2
+            x0 = max(0, min(w - cw, cx - cw // 2))
+            return x0, 0, cw, h
+    return 0, 0, w, h
+
+
 def grab_client(hwnd: int) -> np.ndarray:
-    """抓一帧客户区，返回 BGR numpy 数组。窗口被遮挡也能抓到。"""
+    """抓一帧客户区（自动去掉 16:10 的黑边），返回 BGR numpy 数组。"""
     result: dict[str, np.ndarray] = {}
 
     capture = WindowsCapture(window_hwnd=hwnd, cursor_capture=False, draw_border=False)
@@ -93,4 +148,6 @@ def grab_client(hwnd: int) -> np.ndarray:
     y0 = max(0, min(oy, img.shape[0] - 1))
     x1 = min(img.shape[1], x0 + cw)
     y1 = min(img.shape[0], y0 + ch)
-    return img[y0:y1, x0:x1].copy()
+    client = img[y0:y1, x0:x1].copy()
+    cx, cy, w, h = detect_content_rect(client)
+    return client[cy:cy + h, cx:cx + w].copy()
