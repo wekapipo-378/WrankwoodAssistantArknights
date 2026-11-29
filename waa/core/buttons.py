@@ -65,10 +65,11 @@ def _components(roi: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     return out
 
 
-def _read_speed(gray: np.ndarray) -> tuple[float, bool, bool]:
-    """返回 (m, bullet, drawn)。"""
-    x0, y0, x1, y1 = SPEED_ROI
-    roi = gray[y0:y1, x0:x1]
+def read_speed_roi(roi: np.ndarray) -> tuple[float, bool, bool]:
+    """对已裁好的倍速键 ROI（SPEED_ROI 的 100×105 灰度图）判读。
+
+    返回 (m, bullet, drawn)。逻辑帧时钟只裁一块小图，不必把整帧转灰度。
+    """
     comps = _components(roi)
 
     tall = [c for c in comps
@@ -91,6 +92,11 @@ def _read_speed(gray: np.ndarray) -> tuple[float, bool, bool]:
     if wide or len(mid) >= 3:
         return 1.0, True, True
     return 1.0, False, False
+
+
+def _read_speed(gray: np.ndarray) -> tuple[float, bool, bool]:
+    x0, y0, x1, y1 = SPEED_ROI
+    return read_speed_roi(gray[y0:y1, x0:x1])
 
 
 def _read_pause(gray: np.ndarray) -> tuple[bool | None, bool]:

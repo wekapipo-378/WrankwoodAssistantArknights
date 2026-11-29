@@ -18,7 +18,7 @@ from waa.core.axis import read_axis  # noqa: E402
 from waa.core.excel_report import ExcelReporter, _frame_time_text  # noqa: E402
 
 TMP = os.path.join(ROOT, "out", "_inplace_test")
-SRC = os.path.join(ROOT, "axes", "WAA_标准模板.xlsx")
+SRC = os.path.join(ROOT, "waa", "templates", "WAA_标准模板.xlsx")
 DST = os.path.join(TMP, "WAA_inplace_test.xlsx")
 
 

@@ -25,7 +25,7 @@ from waa.core.waa_counter import WAACounter  # noqa: E402
 from synth_neg_test import render  # noqa: E402
 
 TMP = os.path.join(ROOT, "out", "_rate_test")
-SRC = os.path.join(ROOT, "axes", "WAA_标准模板.xlsx")
+SRC = os.path.join(ROOT, "waa", "templates", "WAA_标准模板.xlsx")
 DST = os.path.join(TMP, "WAA_rate_test.xlsx")
 
 

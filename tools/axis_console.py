@@ -37,6 +37,7 @@ from waa.core.excel_report import (  # noqa: E402
 )
 from waa.core.executor import Executor, FatalReloadError, StopRequested  # noqa: E402
 from waa.core.frame_counter import normalize_frame, start_screen_score  # noqa: E402
+from waa.core.logic_clock import LogicClockWorker  # noqa: E402
 from waa.core.mark_writer import MarkWriter  # noqa: E402
 from waa.core.ocr_name import ocr_text_boxes  # noqa: E402
 from waa.paths import app_root, asset_path, bundle_root  # noqa: E402
@@ -344,6 +345,9 @@ class ConsoleSession:
         self.axis_path = None
         self.counter = None
         self.counter_thread = None
+        # 按暂停键状态积分的逻辑帧时钟（logic 命令），默认不启动。
+        self.logic_worker = None
+        self.logic_split = True      # 暂停/恢复切换那一帧对半分摊
         self.reporter = None
         self.executor = None
         self.run_thread = None
@@ -1257,6 +1261,7 @@ class ConsoleSession:
     def status(self) -> None:
         if self.counter is None:
             print("没有加载轴，也没有预览计数器")
+            self._print_logic_status()
             return
         data = None
         if self.reporter is not None:
@@ -1276,6 +1281,102 @@ class ConsoleSession:
         self._print_run_info(data)
         if self.executor is None:
             print("  （未 load 轴：当前为预览模式；HUD 字段按当前画面识别）")
+        self._print_logic_status()
+
+    def _print_logic_status(self) -> None:
+        if self.logic_worker is not None:
+            print(self.logic_worker.status_text())
+
+    # ---------- 逻辑帧时钟 ----------
+    def logic_command(self, rest: str) -> None:
+        """按暂停键状态积分逻辑帧；只读画面，不读内存、不按键。"""
+        parts = rest.strip().lower().split()
+        sub = parts[0] if parts else "status"
+        worker = self.logic_worker
+        if sub in ("", "status"):
+            if worker is None:
+                print("logic 未启动（logic start 开始；stop/status/reset/dump）")
+            else:
+                print(worker.status_text())
+            return
+        if sub == "start":
+            if worker is not None and worker.alive:
+                print("logic 已在运行；清零用 logic reset，重启用 logic stop")
+                return
+            if worker is not None:
+                # 上一次抓屏已经自己停了（例如窗口关过），先收尾再重开
+                try:
+                    worker.stop()
+                except Exception:
+                    pass
+                self.logic_worker = None
+            w = LogicClockWorker(self.hwnd, split=self.logic_split)
+            try:
+                w.start()
+            except Exception as exc:
+                print(f"[logic] 启动失败：{exc}")
+                return
+            self.logic_worker = w
+            split = "半帧分摊" if self.logic_split else "严格"
+            print(f"[logic] 已开始：只裁暂停键 ROI，按帧时间戳积分；状态切换={split}")
+            if w.csv_path:
+                print(f"[logic] 逐帧日志：{w.csv_path}")
+            return
+        if sub == "stop":
+            if worker is None:
+                print("logic 没有在运行")
+                return
+            worker.stop()
+            s = worker.clock.snapshot()
+            self.logic_worker = None
+            print(f"[logic] 已停止：逻辑帧={s.logic_frame_count} "
+                  f"游戏时长={s.game_time_ms / 1000:.3f}s "
+                  f"运行={s.running_s:.3f}s 暂停={s.paused_s:.3f}s "
+                  f"未识别={s.unknown_s:.3f}s")
+            print(f"[logic] 帧={s.frames} 重复={s.duplicates} "
+                  f"丢帧={s.long_gaps} 采样={s.render_fps:.1f}fps")
+            return
+        if sub == "reset":
+            if worker is None:
+                print("logic 没有在运行")
+                return
+            start = 0
+            if len(parts) > 1 and parts[1].lstrip("+-").isdigit():
+                start = max(0, int(parts[1]))
+            worker.reset(start)
+            print(f"[logic] 已清零，从逻辑帧 {worker.clock.logic_frame_count} 开始")
+            return
+        if sub == "split":
+            value = parts[1] if len(parts) > 1 else ""
+            if value in ("on", "1", "true", "开"):
+                enabled = True
+            elif value in ("off", "0", "false", "关"):
+                enabled = False
+            elif not value:
+                state = "开" if self.logic_split else "关"
+                print(f"[logic] 半帧分摊：{state}")
+                return
+            else:
+                print("用法：logic split on|off")
+                return
+            self.logic_split = enabled
+            if worker is not None:
+                worker.set_split(enabled)
+            print(f"[logic] 半帧分摊已{'开' if enabled else '关'}"
+                  + ("（对当前 run 生效）" if worker is not None else ""))
+            return
+        if sub == "dump":
+            if worker is None:
+                print("logic 没有在运行")
+                return
+            n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 30
+            lines = worker.dump(n)
+            if not lines:
+                print("[logic] 还没有帧")
+            for line in lines:
+                print("  " + line)
+            return
+        print("用法：logic start|stop|status|reset [帧号]|split on/off|dump [n]")
 
     # ---------- 文件 ----------
     def _pick_file(self, save: bool = False, title: str = "选择 Excel"):
@@ -1661,6 +1762,8 @@ class ConsoleSession:
                     self.resume()
                 elif cmd == "status":
                     self.status()
+                elif cmd == "logic":
+                    self.logic_command(rest)
                 elif cmd == "offset":
                     self.offset_command(rest)
                 elif cmd == "frame":
@@ -1741,6 +1844,9 @@ class ConsoleSession:
         print("")
         print("  ── 查看 ──")
         print("  status           输出运行信息全部字段（未 load 也能看预览）")
+        print("  logic [子命令]   按暂停键状态计战斗逻辑帧（30Hz）")
+        print("                   start / stop / status / reset [帧号]")
+        print("                   split on/off（半帧分摊，默认开）/ dump [n]")
         print("  cards / units    识别待部署区每张卡是谁及头像中心")
         print("  frame [值|+n|-n] 查看/设置当前帧；+n/-n 相对")
         print("  offset [值]      查看/设置 offset（绝对；可写 +5/-5）")
@@ -1769,6 +1875,12 @@ class ConsoleSession:
         except Exception:
             pass
         self._teardown_runtime()
+        if self.logic_worker is not None:
+            try:
+                self.logic_worker.stop()
+            except Exception:
+                pass
+            self.logic_worker = None
         if self.write_writer is not None:
             self.write_writer.close()
         try:

@@ -27,7 +27,7 @@ from waa.core.executor import Executor  # noqa: E402
 from waa.core.mark_writer import MarkWriter  # noqa: E402
 
 TMP = os.path.join(ROOT, "out", "_console_test")
-SRC = os.path.join(ROOT, "axes", "WAA_标准模板.xlsx")
+SRC = os.path.join(ROOT, "waa", "templates", "WAA_标准模板.xlsx")
 
 
 def check(cond, label):

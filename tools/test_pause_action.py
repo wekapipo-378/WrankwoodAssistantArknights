@@ -18,7 +18,7 @@ from waa.core.axis import AxisAction, read_axis  # noqa: E402
 from waa.core.executor import Executor  # noqa: E402
 
 TMP = os.path.join(ROOT, "out", "_pause_test")
-SRC = os.path.join(ROOT, "axes", "WAA_标准模板.xlsx")
+SRC = os.path.join(ROOT, "waa", "templates", "WAA_标准模板.xlsx")
 DST = os.path.join(TMP, "WAA_pause_test.xlsx")
 
 
