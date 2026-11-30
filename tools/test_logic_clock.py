@@ -298,10 +298,12 @@ def feed_period(clock, t0, n, dt, period, m=1.0, bullet=False):
 def test_speed() -> None:
     """倍速/子弹时间的周期映射：1/30 的 1× / 0.5× / 5×。"""
     for m, bullet, want, label in (
-            (1.0, False, TICK_S, "1X"),
-            (2.0, False, 0.5 * TICK_S, "2X"),
-            (1.0, True, 5.0 * TICK_S, "1X 子弹"),
-            (2.0, True, 5.0 * TICK_S, "2X 子弹")):
+            (1.0, False, TICK_S, "1X(1.0×)"),
+            (2.0, False, 0.5 * TICK_S, "2X(2.0×)"),
+            (0.2, False, 5.0 * TICK_S, "直接给 0.2×"),
+            (1.0, True, 5.0 * TICK_S, "1X 子弹(0.2×)"),
+            (2.0, True, 5.0 * TICK_S, "2X 子弹(0.2×)"),
+            (0.0, False, TICK_S, "倍率 0 兜底 1X")):
         got = logic_period_s(m, bullet)
         check(abs(got - want) < 1e-12,
               f"{label} 周期 {got * 1000:.3f}ms（期望 {want * 1000:.3f}）")

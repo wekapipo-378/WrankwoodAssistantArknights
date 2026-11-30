@@ -41,6 +41,7 @@ import numpy as np
 from windows_capture import WindowsCapture
 
 from .buttons import SPEED_ROI, read_speed_roi
+from .speed_icon import SpeedIconDetector, SpeedState
 from .capture import client_offset, client_rect
 from ..paths import app_root
 from .pause_icon import (
@@ -52,22 +53,28 @@ LOGIC_HZ = 30.0
 TICK_S = 1.0 / LOGIC_HZ             # 游戏 fixedDeltaTime = 1/30
 LOGIC_FRAME_S = TICK_S
 LOGIC_FRAME_MS = TICK_S * 1000.0
-# 子弹时间一帧 = 5/30。费用累加器里的 69905/2^21 只是 WAA 的整数近似，
-# 不是游戏帧长（2^21/30 = 69905.07，取整 69905）。
-BULLET_FRAME_S = 5.0 * TICK_S
+# 速度用"倍率"统一表达（用户 2026-11-29 确认）：
+#   1X = 1.0×、2X = 2.0×、子弹时间 = 0.2×
+#   一逻辑帧的墙钟时长 = TICK_S / 倍率
+# 所以子弹时间一帧 = TICK_S / 0.2 = 5/30 = 166.67ms。
+# 费用累加器里的 69905/2^21 只是 WAA 的整数近似，不是游戏帧长。
+SPEED_1X = 1.0
+SPEED_2X = 2.0
+SPEED_BULLET = 0.2
+BULLET_FRAME_S = TICK_S / SPEED_BULLET
 SPEED_ROI_W = SPEED_ROI[2] - SPEED_ROI[0]
 SPEED_ROI_H = SPEED_ROI[3] - SPEED_ROI[1]
 
 
-def logic_period_s(speed_m: float, bullet: bool) -> float:
-    """当前状态下一逻辑帧的墙钟时长。
+def logic_period_s(speed_m: float, bullet: bool = False) -> float:
+    """当前倍率下一逻辑帧的墙钟时长 = (1/30) ÷ 倍率。
 
-    1X = 1/30，2X = 0.5×，子弹时间 = 5×（与倍速无关）。
+    倍率：1X = 1.0，2X = 2.0，子弹时间 = 0.2（与 1X/2X 互斥，直接覆盖）。
     """
-    if bullet:
-        return BULLET_FRAME_S
-    m = max(1.0, float(speed_m))
-    return LOGIC_FRAME_S / m
+    sp = SPEED_BULLET if bullet else float(speed_m)
+    if sp <= 0:
+        sp = SPEED_1X
+    return TICK_S / sp
 TIMESPAN_UNIT_S = 1e-7          # WGC/DXGI timespan：100ns
 _EPS = 1e-9
 LONG_GAP_S = 0.15               # 超过这个帧间隔就记一条“丢帧”
@@ -332,6 +339,16 @@ class LogicClockWorker:
         self._bullet = False
         self._speed_seen = 0
         self._speed_hash: int | None = None
+        # 预置模板（1X/2X）；找不到就退回纯几何
+        self._speed_det = SpeedIconDetector()
+        try:
+            import os.path as _osp
+            _dir = _osp.join(_osp.dirname(_osp.dirname(_osp.abspath(__file__))),
+                             "templates", "speed_icon")
+            if self._speed_det.load_templates(_dir) < 2:
+                self._speed_det = None
+        except Exception:
+            self._speed_det = None
         self._printed_mode: tuple[float, bool] | None = None
         self._perf_clock = False            # timespan 不可用时退回到达时间
         self._bad_timespan = 0
@@ -403,7 +420,7 @@ class LogicClockWorker:
         s = self.clock.snapshot()
         head = "运行中" if self.alive else (
             f"已停止（{self._error}）" if self._error else "已停止")
-        mode = ("子弹" if s.bullet
+        mode = ("0.2X子弹" if s.bullet
                 else ("2X" if s.speed_m >= 1.5 else "1X"))
         return (f"logic {head}：逻辑帧={s.logic_frame_count} "
                 f"余量={s.accumulated_game_time_ms:.2f}ms "
@@ -490,11 +507,11 @@ class LogicClockWorker:
         speed_gray = self._gray_roi(buf, self._speed_box,
                                     (SPEED_ROI_W, SPEED_ROI_H))
         if speed_gray is not None:
-            # 倍速图标长期不动，按内容哈希缓存，只有变化时才重跑连通块
+            # 倍速图标长期不动，按内容哈希缓存，只有变化时才重跑识别
             speed_hash = hash(speed_gray.tobytes())
             if speed_hash != self._speed_hash:
-                m, bullet, drawn = read_speed_roi(speed_gray)
                 self._speed_hash = speed_hash
+                m, bullet, drawn = self._read_speed(speed_gray)
                 if drawn:
                     self._speed_m = m
                     self._bullet = bullet
@@ -537,6 +554,25 @@ class LogicClockWorker:
         self._write_csv(rel_ts, s, state, score, duplicate, note)
         self._print_transition(state, rel_ts, count, acc_ms)
         self._print_mode(period_s)
+
+    def _read_speed(self, speed_gray) -> tuple[float, bool, bool]:
+        """模板优先，几何只在模板认不出时用（且只用它判 >>>）。
+
+        为什么不用纯几何：HUD 淡入期 ROI 很暗，连通块会把噪点凑成数字，
+        实测会报出不存在的 2X，把周期从 1/30 变成 1/60。
+        """
+        if self._speed_det is not None:
+            st = self._speed_det.classify_boosted(speed_gray)
+            if st == SpeedState.SPEED_1X:
+                return 1.0, False, True
+            if st == SpeedState.SPEED_2X:
+                return 2.0, False, True
+            # 认不出：只采纳"确实画出了 >>>"这一种情况
+            _, bullet, drawn = read_speed_roi(speed_gray)
+            if drawn and bullet:
+                return 1.0, True, True
+            return 1.0, False, False
+        return read_speed_roi(speed_gray)
 
     def _mode_text(self) -> str:
         if self._bullet:
