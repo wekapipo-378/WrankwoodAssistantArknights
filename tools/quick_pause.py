@@ -1,22 +1,22 @@
 #!/usr/bin/env python
 """进图后尽早暂停，并报告停在第几帧。
 
-背景：进图后战斗 HUD 先淡入，暂停键（两根竖条）先出现，但要等游戏真正
-"开始运行"之后按键才生效，之前按会被吞。实测从暂停键出现到费用条开始动
-是 1.70~1.78s（60fps 下 102~107 帧）。
+背景：进图时标题卡切到地图画面的那一帧（画面跳亮，A），暂停键同时出现；
+之后游戏还要约 1.65~1.70s 才真正开始运行（开局帧，S）。S 之前按键会被
+游戏丢弃。S 那一帧倍速键会从暗单帧跳成纯白。名词见 GLOSSARY.md。
 
 两种触发方式：
-  --trigger bar      盯费用条，第一次出现干净填充（= 第 2 帧）就按。
-                     可靠、不会被吞，但落点固定晚 1~2 帧。
-  --trigger predict  不等条动，暂停键出现后固定 --delay 秒就按。
-                     有机会停在 0 帧，但 A->B 本身有 ±80ms 抖动，可能按早被吞。
+  --trigger speed    （默认）认出暂停键后盯倍速键，一跳亮（= S）就按。
+                     不会按在 S 之前，落点取决于识别 + 按键延迟。
+  --trigger predict  暂停键出现后固定 --delay 秒就按，不看倍速键。
+                     有机会停在 0 帧，但 A->S 有约 1.5 帧抖动，可能按早被吞。
 
 不管哪种，按完都会读一次费用条，把**实际停在第几帧**报出来（0/1/2/...）。
 补按是故意不做的：暂停是二值 toggle，盲按第二次就是把游戏点开。
 
 用法：
-  python tools/quick_pause.py                      默认 bar 触发
-  python tools/quick_pause.py --trigger predict --delay 1.69
+  python tools/quick_pause.py                      默认 speed 触发
+  python tools/quick_pause.py --trigger predict --delay 1.65
   python tools/quick_pause.py --video x.mp4        录像回放，验证触发时刻
 """
 
@@ -36,9 +36,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from waa.core.buttons import SPEED_ROI, read_speed_roi  # noqa: E402
+from waa.core.buttons import (  # noqa: E402
+    SPEED_ROI, SPEED_WHITE_MIN, SPEED_WHITE_ROI, read_speed_roi,
+)
 from waa.core.frame_counter import (  # noqa: E402
-    classify_frame, measure_bar, normalize_frame,
+    classify_frame, normalize_frame,
 )
 from waa.core.pause_icon import (  # noqa: E402
     IconState, PauseIconDetector, crop_pause_roi, white_ratio,
@@ -51,39 +53,30 @@ LOG_PATH = os.path.join(ROOT, "out", "quick_pause_log.csv")
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
 
-# 条触发：A 之后先跳过 HUD 淡入期（measure_bar 会把半透明卡片读成 136~149）
-SCAN_DELAY_S = 1.0
-# 条触发：A 之后这么久还没等到条动就放弃这一段
+# A 之后这么久还没等到开局帧就放弃这一段（录像里 A->S 最长约 1.73s）
 GIVE_UP_S = 3.0
-# 开局判据：cap_diff 相对"20 帧前基线"的涨幅。必须用相对值——不同关卡
-# 空槽亮度差很多（实测空槽 -20.7 / -7.6 / +9），绝对阈值会漏。真起点的
-# 涨幅实测 +20~+32，取 12 留余量。用 phase 判不行：HUD 淡入期 measure_bar
-# 会把半透明卡片读成 136~143 的假宽度（实测把落点打到 23）。
-CAP_DIFF_RISE = 12.0
-# 按住模式：一直按着键，最多等这么久；超时就松开并报没停住
-HOLD_TIMEOUT_S = 3.0
-CAP_BASE_FAR = 6          # 基线取 6~20 帧前，避开正在爬升的那几帧
-CAP_BASE_SPAN = 20
-# 预测触发：A 之后多久按（A->B 实测均值 1.739s，减去按键生效的一点点）
+# 开局帧判据（跳变）：倍速键区域最亮像素，前一帧低于 SPEED_DARK_MAX、
+# 这一帧到 SPEED_WHITE_MIN（245）以上。录像 25 段真开局前一帧都在
+# 128~185；AFA 的"有 ≥245 就算"会被前一帧已是 214~242 的画面误触发。
+SPEED_DARK_MAX = 200
+# 预测触发：A 之后多久按（录像 A->S 1.65~1.70s）
 DEFAULT_DELAY_S = 1.65
 # 按完多久读落点（要等按键生效 + 图标翻面）
 SETTLE_S = 0.45
-# 判定"干净起点"用的条宽历史长度
-HISTORY = 8
-START_MAX_W = 60
 
 
-def is_entry_start(width: int, history: list[int]) -> bool:
-    """条宽是否刚进入第一次填充。
+def speed_peak(frame: np.ndarray) -> int:
+    """倍速键区域（AFA 同款 SPEED_WHITE_ROI）里最亮的像素值。"""
+    gray = normalize_frame(gray_of(frame))
+    x0, y0, x1, y1 = SPEED_WHITE_ROI
+    roi = gray[y0:y1, x0:x1]
+    return int(roi.max()) if roi.size else 0
 
-    B 之前条宽要么是 0/1（空条），要么是 136~149（HUD 半透明的假宽度）；
-    第一次真填充是 5（= 2/30）。所以"落在 4~60 且之前是空条或假值"就是起点。
-    """
-    if not (4 <= width <= START_MAX_W):
-        return False
-    if len(history) < 3:
-        return False
-    return max(history) >= 100 or max(history) <= 2
+
+def is_game_start(prev_peak: int | None, peak: int) -> bool:
+    """倍速键是否在这一帧从暗跳成纯白（= 开局帧 S）。"""
+    return (prev_peak is not None and prev_peak < SPEED_DARK_MAX
+            and peak >= SPEED_WHITE_MIN)
 
 
 def gray_of(frame: np.ndarray) -> np.ndarray:
@@ -147,21 +140,20 @@ def read_period(frame: np.ndarray):
 
 
 class EntryPause:
-    """IDLE -> ICON -> (WAIT | START) -> REPORT。"""
+    """IDLE -> ICON -> (SPEED | WAIT) -> REPORT。
 
-    def __init__(self, trigger: str = "bar", delay: float = DEFAULT_DELAY_S,
+    A（暂停键出现）在 speed 模式里只是进关闸门：防止在菜单里看到倍速键
+    变亮就按 Esc（菜单里 Esc 是返回）。真正的按键时刻是开局帧 S。
+    """
+
+    def __init__(self, trigger: str = "speed", delay: float = DEFAULT_DELAY_S,
                  simulate: bool = False, auto_reset: bool = False,
-                 low_score: float = 0.65, detect: str = "white",
-                 fallback: str = "none", hold: bool = False):
-        if trigger not in ("bar", "predict", "cap"):
+                 low_score: float = 0.65, detect: str = "white"):
+        if trigger not in ("speed", "predict"):
             raise ValueError(trigger)
         self.detector = PauseIconDetector(low_score=low_score)
         # 暂停键是固定 UI，模板随仓库预置；加载到就不用冷启动几何了
         self.detect = detect
-        self.fallback = fallback
-        # hold：A 之后按住键不放，等图标翻成 PAUSED 再松。模拟器宏的做法——
-        # 不去预测游戏什么时候开始，而是把键举在那里让游戏自己挑第一帧。
-        self.hold = bool(hold) and not simulate
         self.loaded = self.detector.load_templates(TPL_DIR)
         self._last_st = None
         self._ratio = 0.0
@@ -170,7 +162,8 @@ class EntryPause:
         # 游戏可能"暂停又继续"。
         self._press_lock = threading.Lock()
         self._pressed = False
-        self._diffs = deque(maxlen=CAP_BASE_SPAN + 10)
+        self._sp_prev: int | None = None   # 上一帧倍速键最亮像素
+        self._t_start: float | None = None  # 开局帧 S 的时刻
         self.trigger = trigger
         self.delay = float(delay)
         self.simulate = simulate
@@ -181,13 +174,10 @@ class EntryPause:
         self._run = 0
         self._gap = 99                   # 距上一次 RUNNING 隔了几帧
         self._trace: deque = deque(maxlen=200)
-        self._last_phase: int | None = None
         self._t_first_run = None          # 第一次看到 RUNNING 的时刻
-        self._cap: list = []             # cap 模式逐帧 (t, phase, width, capdiff)
         self._t_icon: float | None = None
         self._t_press: float | None = None
         self._report_at = 0.0
-        self._widths: list[int] = []
 
     # ---- 对外 ----
     def _state(self, frame: np.ndarray) -> IconState:
@@ -256,65 +246,33 @@ class EntryPause:
                     self._run = 1
                     self._t_first_run = t    # 新一段的第一帧
                 self._gap = 0
-                need = 1 if self.trigger == "cap" else 2
-                if self._run >= need:
+                if self._run >= 2:
                     # A 记"第一次看到"的时刻，不是确认的那一帧（否则白晚 1 帧）
                     self._t_icon = self._t_first_run or t
-                    self._widths.clear()
-                    if self.hold:
-                        self.state, kind = "HOLD", "按住等图标翻面"
-                    elif self.trigger == "predict":
+                    if self.trigger == "predict":
                         self.state, kind = "WAIT", ("预测 %g s 后按" % self.delay)
-                        self._last_phase = None
-                    elif self.trigger == "cap":
-                        self.state, kind = "CAP", "等条帽亮（第 1 帧）"
-                        self._last_phase = None
-                        self._cap.clear()
-                        self._diffs.clear()
                     else:
-                        self.state, kind = "START", "等费用条动"
-                    self._widths.clear()
+                        self.state, kind = "SPEED", "等开局帧（倍速键跳亮）"
+                        # 确认 A 的这一帧就开始记倍速键亮度，下一帧才能判跳变
+                        self._sp_prev = speed_peak(frame)
+                        self._t_start = None
                     print(f"[quick] 暂停键出现 A={self._t_icon:.3f}s，{kind}")
                     self._dump_trace()
-                    if self.hold:
-                        return "hold_start"
             else:
                 self._gap += 1
                 if self._gap > 2:
                     self._run = 0
             return None
 
-        if self.state == "CAP":
-            # B 就在这一帧：条帽由暗变亮。与 A 的时刻无关，A->B 在 0.27~1.80s
-            # 之间怎么变都不影响，所以不用按关卡标定 delay。
-            bar = classify_frame(normalize_frame(gray_of(frame)))
-            self._cap.append((t, bar.phase, bar.width,
-                              round(float(bar.cap_diff), 1)))
-            if self._cap_started(bar):
-                return self._do_press(t, "cap")
-            self._last_phase = bar.phase
+        if self.state == "SPEED":
+            # 开局帧 S：倍速键从暗单帧跳成纯白。看到就按，不预测、不补偿。
+            peak = speed_peak(frame)
+            prev, self._sp_prev = self._sp_prev, peak
+            if is_game_start(prev, peak):
+                self._t_start = t
+                return self._do_press(t, "speed")
             if t - (self._t_icon or t) > GIVE_UP_S:
-                self._finish(None, None, "超时：没等到条帽亮")
-            return None
-
-        if self.state == "HOLD":
-            # 键一直按着；图标一翻成三角就立刻松开，落点就等于"游戏响应的
-            # 第一帧"。不需要预测 B，A->B 怎么变都不影响。
-            if st == IconState.PAUSED:
-                self._t_press = t
-                self._timer_armed = True
-                self._report_at = t + (0.0 if self.simulate else SETTLE_S)
-                self.state = "REPORT"
-                print(f"[quick] 已翻面，松开 t={t:.3f}s"
-                      f"（A+{t - (self._t_icon or t):.3f}s，hold）")
-                return "hold_release"
-            if t - (self._t_icon or t) > HOLD_TIMEOUT_S:
-                self._t_press = t
-                self._timer_armed = True
-                self._report_at = t + (0.0 if self.simulate else SETTLE_S)
-                self.state = "REPORT"
-                print(f"[quick] 按住 {HOLD_TIMEOUT_S:g}s 仍未翻面，松开")
-                return "hold_release"
+                self._finish(None, None, "超时：没等到开局帧")
             return None
 
         if self.state == "WAIT":
@@ -324,29 +282,8 @@ class EntryPause:
             # 这里只负责录像回放；_timer_armed 时不要重复按。
             if self._timer_armed:
                 return None
-            if self.fallback == "cap":
-                # A 只是闸门，真正按下时机看 B：A->B 在 0.27~1.80s 之间变，
-                # 等满 delay 的局如果游戏已经开跑，就立刻按，别再等到超时。
-                bar = classify_frame(normalize_frame(gray_of(frame)))
-                if self._cap_started(bar):
-                    return self._do_press(t, "predict+cap")
             if t - (self._t_icon or t) >= self.delay:
                 return self._do_press(t, "predict")
-            return None
-
-        if self.state == "START":
-            width = max(0, measure_bar(gray_of(frame))[0])
-            elapsed = t - (self._t_icon or t)
-            history = self._widths[-HISTORY:]
-            hit = (elapsed >= SCAN_DELAY_S
-                   and is_entry_start(width, history[:-1] if history else []))
-            self._widths.append(width)
-            if len(self._widths) > HISTORY:
-                self._widths.pop(0)
-            if hit:
-                return self._do_press(t, "bar")
-            if elapsed > GIVE_UP_S:
-                self._finish(None, None, "超时：没等到费用条动")
             return None
 
         if self.state == "REPORT":
@@ -364,8 +301,8 @@ class EntryPause:
         self._t_press = None
         self._timer_armed = False
         self._pressed = False
-        self._diffs.clear()
-        self._widths.clear()
+        self._sp_prev = None
+        self._t_start = None
 
     def set_delay(self, value: float) -> None:
         self.delay = float(value)
@@ -400,34 +337,6 @@ class EntryPause:
         return self.state == "DONE"
 
     # ---- 内部 ----
-    def _cap_started(self, bar) -> bool:
-        """这一帧是不是"开局第 1 帧"：条帽相对基线明显变亮，且条还没填充。"""
-        diff = float(bar.cap_diff)
-        hist = self._diffs
-        started = False
-        if (bar.phase is not None and bar.width <= 40
-                and len(hist) >= CAP_BASE_FAR + 2):
-            base = float(np.median(list(hist)[-CAP_BASE_SPAN:-CAP_BASE_FAR]))
-            started = diff - base >= CAP_DIFF_RISE
-        hist.append(diff)
-        if len(hist) > CAP_BASE_SPAN + 10:
-            hist.pop(0)
-        return started
-
-    def _dump_cap(self) -> None:
-        """cap 模式下把 A 到按键之间的逐帧 phase/宽度/条帽差值写出来。"""
-        if self.simulate or not self._cap:
-            return
-        try:
-            path = os.path.join(ROOT, "out", "quick_pause_trace.txt")
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            seq = " ".join(f"{tt:.3f}:p{ph}/w{w}/c{c}"
-                           for tt, ph, w, c in self._cap)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(time.strftime("%H:%M:%S") + " CAP | " + seq + "\n")
-        except Exception:
-            pass
-
     def _dump_trace(self, tag: str = "A", at: float | None = None) -> None:
         """把最近 200 帧的判定轨迹写成一行。
 
@@ -470,8 +379,6 @@ class EntryPause:
         gap = t - (self._t_icon or t)
         print(f"[quick] 按下 t={t:.3f}s（A+{gap:.3f}s，{why}）")
         self._dump_trace("PRESS", t)
-        if why == "cap":
-            self._dump_cap()
         return "press"
 
     def _report(self, frame: np.ndarray, t: float) -> None:
@@ -497,7 +404,7 @@ class EntryPause:
         if period is None:
             period = 1.0 / 30.0
             self._advice_guess = True
-        if num and stopped and self.trigger != "cap":
+        if num and stopped and self.trigger == "predict":
             self._advice = self.delay - num * period
         if self.simulate:
             note = "模拟：按下瞬间的位置"
@@ -519,10 +426,15 @@ class EntryPause:
 
     def _finish(self, num: int | None, width: int | None, note: str) -> None:
         gap = ((self._t_press or 0) - (self._t_icon or 0)) if self._t_icon else None
+        # A->S：攒实机数据，看 predict 的 delay 该定多少（只有 speed 模式量得到）
+        a_to_s = (self._t_start - self._t_icon
+                  if self._t_start is not None and self._t_icon is not None
+                  else None)
         self.events.append({
             "t_icon": self._t_icon,
             "t_press": self._t_press,
             "gap": gap,
+            "a_to_s": a_to_s,
             "frame": num,
             "width": width,
             "note": note,
@@ -534,6 +446,8 @@ class EntryPause:
         show = "-" if num is None else num
         print(f"[quick] {note}：{label} = {show}/30 帧，"
               f"条宽 {width}，倍速 {spd}")
+        if a_to_s is not None:
+            print(f"[quick] A->S（画面跳亮到开局帧）= {a_to_s:.3f}s")
         adv = getattr(self, "_advice", None)
         if adv is not None:
             guess = "（倍速读不到，按 1X 估）" if self._advice_guess else ""
@@ -545,10 +459,10 @@ class EntryPause:
             self._run = 0
             self._t_icon = None
             self._t_press = None
-            self._widths.clear()
             self._pressed = False          # 否则下一段永远按不下去
             self._timer_armed = False
-            self._diffs.clear()
+            self._sp_prev = None
+            self._t_start = None
 
 
 def _tune_next(delay: float, ev: dict, tuning: bool) -> float:
@@ -602,8 +516,9 @@ def write_log(args: argparse.Namespace, ev: dict,
               delay: float | None = None) -> None:
     """每局追加一行，攒几局就能看出 A->B 的真实分布、该取哪个 delay。"""
     import csv
+    # a_to_s 是 2026-11-30 加在末尾的列，之前的旧行这一列为空
     header = ["time", "trigger", "delay", "t_icon", "t_press", "gap",
-              "frame", "width", "note", "advice"]
+              "frame", "width", "note", "advice", "a_to_s"]
     new = not os.path.isfile(LOG_PATH)
     try:
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
@@ -617,6 +532,7 @@ def write_log(args: argparse.Namespace, ev: dict,
                 f"{ev.get('t_icon') or 0:.3f}", f"{ev.get('t_press') or 0:.3f}",
                 f"{ev.get('gap') or 0:.3f}", ev.get("frame"),
                 ev.get("width"), ev.get("note"), ev.get("advice"),
+                "" if ev.get("a_to_s") is None else f"{ev['a_to_s']:.3f}",
             ])
         print(f"[quick] 已记一行到 {LOG_PATH}")
     except Exception as exc:
@@ -699,17 +615,6 @@ def _restore_timing() -> None:
         pass
 
 
-def key_hold(key: str) -> None:
-    """按下不松（hold 模式）。"""
-    from waa.core.send_input import key_down
-    key_down(VK_ESCAPE if key == "esc" else VK_SPACE)
-
-
-def key_release(key: str) -> None:
-    from waa.core.send_input import key_up
-    key_up(VK_ESCAPE if key == "esc" else VK_SPACE)
-
-
 def press_once(key: str, hold_ms: float = 50.0) -> None:
     """发一次按键，按住时间可调。
 
@@ -737,17 +642,11 @@ def run_live(args: argparse.Namespace) -> int:
         print(f"找不到游戏窗口：{args.window_title}")
         return 2
     print(f"窗口 hwnd={hwnd}；先回编队界面（暂停键消失），再点开始行动")
-    if args.hold:
-        print(f"[quick] 模式：按住 {args.key.upper()} 不放，图标翻面即松开"
-              f"（不看 delay，最多等 3s）")
-        print("[quick] 注意：实测 PC 版在游戏开始前按的键会被丢弃，"
-              "这个模式可能一直等不到翻面")
     _boost_timing()
     stream = CaptureStream(hwnd)
     stream.start()
     ep = EntryPause(trigger=args.trigger, delay=args.delay,
-                    low_score=args.min_score, detect=args.detect,
-                    fallback=args.fallback, hold=args.hold)
+                    low_score=args.min_score, detect=args.detect)
     if ep.loaded:
         print(f"[quick] 已加载 {ep.loaded} 个预置模板（直接走模板，不用几何）")
     else:
@@ -761,7 +660,6 @@ def run_live(args: argparse.Namespace) -> int:
     last_frame = None
     t_last = 0.0
     last_new = time.perf_counter()
-    holding = False
     try:
         for r in range(total):
             ep.set_delay(delay)
@@ -811,33 +709,20 @@ def run_live(args: argparse.Namespace) -> int:
                 last_frame, t_last = frame, t
                 last_new = now
                 last_state = ep.state
-                if action == "hold_start":
-                    if not args.dry_run:
-                        key_hold(args.key)
-                        holding = True
-                        print(f"[quick] 按住 {args.key.upper()} 不放，等图标翻面")
-                elif action == "hold_release":
-                    if holding:
-                        key_release(args.key)
-                        holding = False
-                elif action and not args.dry_run:
+                if action and not args.dry_run:
                     # 不抢焦点：使用者自己保证游戏在前台
                     press_once(args.key, args.hold_ms)
             ev = ep.events[-1]
             ev["delay_used"] = delay
             if args.log:
                 write_log(args, ev, delay)
-            delay = _tune_next(delay, ev, total > 1)
+            # 只有 predict 用 delay；speed 模式 --tune 只是连跑 N 局
+            delay = _tune_next(delay, ev,
+                               total > 1 and args.trigger == "predict")
     except KeyboardInterrupt:
         print("\n[quick] 手动中止")
     finally:
         _restore_timing()
-        if holding:
-            try:
-                key_release(args.key)
-                print("[quick] 已强制松开按键")
-            except Exception:
-                pass
         stream.stop()
         if ep.loaded == 0:
             # 只有本来就没有预置模板时才回写；有预置还写就会把仓库里的好模板
@@ -851,8 +736,9 @@ def run_live(args: argparse.Namespace) -> int:
     if total > 1:
         nums = [e.get("frame") for e in ep.events]
         print(f"\n[quick] 各局落点：{nums}")
-        print(f"[quick] 收敛后的 delay = {delay:.3f}"
-              f"（下次直接用它，不用再 --tune）")
+        if args.trigger == "predict":
+            print(f"[quick] 收敛后的 delay = {delay:.3f}"
+                  f"（下次直接用它，不用再 --tune）")
     ev = ep.events[-1] if ep.events else {}
     if "没停住" in str(ev.get("note")):
         import win32gui as _wg
@@ -883,7 +769,7 @@ def run_video(args: argparse.Namespace) -> int:
 
     ep = EntryPause(trigger=args.trigger, delay=args.delay,
                     simulate=True, auto_reset=True, low_score=args.min_score,
-                    detect=args.detect, fallback=args.fallback, hold=False)
+                    detect=args.detect)
     idx = 0
     while True:
         ok, frame = cap.read()
@@ -897,8 +783,10 @@ def run_video(args: argparse.Namespace) -> int:
     frames = [e["frame"] for e in ep.events if e["frame"] is not None]
     for e in ep.events:
         gap = f"{e['gap']:.3f}s" if e["gap"] is not None else "  -   "
+        a2s = f"{e['a_to_s']:.3f}s" if e.get("a_to_s") is not None else "  -   "
         print(f"  A={e['t_icon'] or 0:7.3f}s  模拟按下={e['t_press'] or 0:7.3f}s  "
-              f"间隔={gap}  预计={e['frame']}/30  条宽={e['width']}")
+              f"间隔={gap}  A->S={a2s}  预计={e['frame']}/30  条宽={e['width']}"
+              f"  {e['note']}")
     if frames:
         arr = np.array(frames)
         print(f"\n预计落点分布（未真正按键）：{sorted(arr.tolist())}  "
@@ -911,22 +799,16 @@ def main() -> int:
     ap.add_argument("--window-title", default=WINDOW_TITLE)
     ap.add_argument("--key", choices=("space", "esc"), default="esc",
                     help="默认 esc；space 在某些状态下会被吞")
-    ap.add_argument("--hold", action="store_true",
-                    help="[实测 PC 无效] 按住不放等图标翻面；PC 版在 B 之前"
-                         "按下的键会被丢弃，留作记录")
-    ap.add_argument("--fallback", choices=("none", "cap"), default="none",
-                    help="predict 模式下的兜底：cap=看到条帽亮就立刻按"
-                         "（A->B 短于 delay 时不会白等）")
     ap.add_argument("--detect", choices=("white", "tpl"), default="tpl",
                     help="tpl=模板+形状(默认，误判少)；white=数白点(会误判)")
     ap.add_argument("--min-score", type=float, default=0.65,
                     help="低分兜底的分数门槛（默认 0.65；真图标实测 0.74+）")
     ap.add_argument("--press-ms", "--hold-ms", dest="hold_ms", type=float,
                     default=50.0,
-                    help="点按时按住多少毫秒（默认 50；--hold 模式不用它）")
-    ap.add_argument("--trigger", choices=("bar", "predict", "cap"), default="predict",
-                    help="predict=定时预按(默认，含条帽兜底)；"
-                         "cap=条帽亮即按；bar=盯条动")
+                    help="点按时按住多少毫秒（默认 50）")
+    ap.add_argument("--trigger", choices=("speed", "predict"), default="speed",
+                    help="speed=倍速键跳亮（开局帧）即按(默认)；"
+                         "predict=暂停键出现后定时 --delay 秒按")
     ap.add_argument("--delay", type=float, default=DEFAULT_DELAY_S,
                     help="predict 模式下 A 之后多久按（秒）")
     ap.add_argument("--dry-run", action="store_true", help="不按键，只打印判定")
