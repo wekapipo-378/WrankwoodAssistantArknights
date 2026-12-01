@@ -1,0 +1,985 @@
+"""Unified WAA v2 runtime facade (`WaaRuntime`) for FastAPI Server and CLI.
+
+Composes `ClockPump`, `AxisScheduler`, `AxisRecorder`, `GlobalHotkeyManager`,
+`ResourceManager`, and JSON-first axis document CRUD with 100% API compatibility.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import os
+import threading
+import time
+from datetime import datetime
+from typing import Any
+
+import cv2
+
+from waa import VERSION_CHANNEL, __version__
+from waa.domain.axis import AxisAction, AxisDocument, AxisMeta
+from waa.domain.condition import validate_condition
+from waa.domain.state import DeployedUnit
+from waa.io import (
+    RunRecorder,
+    export_report_xlsx,
+    import_waa_xlsx,
+    list_axis_files,
+    load_axis_json,
+    parse_axis_json,
+    save_axis_json,
+)
+from waa.logging_setup import start_session_log, stop_session_log
+from waa.paths import app_root
+from waa.perception import (
+    CardDetector,
+    HudDetector,
+    MapProjector,
+    OcrService,
+    StageDetector,
+    clear_map_cache,
+)
+from waa.platform import (
+    CaptureBus,
+    GlobalHotkeyManager,
+    LowLevelInputListener,
+    TouchDevice,
+    focus_window,
+    input_win32,
+    is_foreground,
+)
+from waa.platform.timing import HighResTimer, hybrid_sleep
+from waa.resources.manager import LEVELS_PATH, ResourceManager
+
+from .clock_pump import VALID_CLOCK_MODES, ClockPump
+from .event_bus import EventBus
+from .primitives import ActionPrimitives
+from .recorder import AxisRecorder
+from .scheduler import AxisScheduler
+from .selftest import run_runtime_selftest
+from .state_store import BattleStateStore
+from .verifier import ActionVerifier
+
+logger = logging.getLogger("waa.engine.runtime")
+
+
+def _sanitize_filename(name: str, fallback: str = "axis") -> str:
+    cleaned = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in (name or "").strip())
+    return cleaned.strip(" .") or fallback
+
+
+def _call_compatible(fn: Any, **kwargs: Any) -> Any:
+    """Invoke ``fn`` passing only keyword arguments accepted by its signature."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(**kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(**kwargs)
+    return fn(**{k: v for k, v in kwargs.items() if k in params})
+
+
+class WaaRuntime:
+    """Unified runtime facade for FastAPI server, WebSocket hub, and CLI."""
+
+    def __init__(
+        self,
+        *,
+        axes_dir: str | None = None,
+        levels_path: str | None = None,
+        capture_bus: CaptureBus | None = None,
+        touch: Any = None,
+        ocr_service: OcrService | None = None,
+        card_detector: CardDetector | None = None,
+        hud_detector: HudDetector | None = None,
+        stage_detector: StageDetector | None = None,
+        resource_manager: ResourceManager | None = None,
+        hotkey_manager: GlobalHotkeyManager | None = None,
+        input_listener: LowLevelInputListener | None = None,
+        enable_hotkeys: bool = True,
+        auto_discover_window: bool = True,
+        auto_update_resources: bool = False,
+    ) -> None:
+        self._axes_dir = os.path.abspath(axes_dir) if axes_dir is not None else os.path.join(app_root(), "axes")
+        self._levels_path = levels_path if levels_path is not None else LEVELS_PATH
+        self._lock = threading.RLock()
+        self._event_bus = EventBus()
+        self._state_store = BattleStateStore(initial_phase="idle")
+
+        self._card_detector = card_detector if card_detector is not None else CardDetector()
+        self._stage_detector = stage_detector if stage_detector is not None else StageDetector()
+        self._ocr_service = ocr_service if ocr_service is not None else OcrService()
+        self._resource_manager = (
+            resource_manager
+            if resource_manager is not None
+            else ResourceManager(on_cache_clear=self._on_resource_cache_clear)
+        )
+        self._clock_pump = ClockPump(
+            state_store=self._state_store,
+            event_bus=self._event_bus,
+            hud_detector=hud_detector if hud_detector is not None else HudDetector(),
+            stage_detector=self._stage_detector,
+            ocr_service=self._ocr_service,
+            capture_bus=capture_bus,
+            auto_discover_window=auto_discover_window,
+        )
+
+        self._enable_hotkeys = bool(enable_hotkeys)
+        self._auto_update_resources = bool(auto_update_resources)
+        self._hotkey_manager = hotkey_manager
+        self._touch: Any = touch
+        self._owns_touch: bool = touch is None
+
+        self._doc: AxisDocument | None = None
+        self._axis_path: str | None = None
+        self._projector_cache: dict[str, MapProjector] = {}
+        self._current_projector: MapProjector | None = None
+        self._scheduler: AxisScheduler | None = None
+        self._run_thread: threading.Thread | None = None
+        self._recorder: RunRecorder | None = None
+        self._recorder_unsub: Any = None
+        self._input_listener: LowLevelInputListener | None = input_listener
+        self._axis_recorder: AxisRecorder | None = None
+        self._last_recorded_count: int = 0
+        self._bg_started = False
+
+    # ---- Properties ----
+    @property
+    def event_bus(self) -> EventBus:
+        return self._event_bus
+
+    @property
+    def state_store(self) -> BattleStateStore:
+        return self._state_store
+
+    @property
+    def clock_pump(self) -> ClockPump:
+        return self._clock_pump
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(
+                self._run_thread is not None
+                and self._run_thread.is_alive()
+                and self._scheduler is not None
+                and not self._scheduler.stop_event.is_set()
+            )
+
+    @property
+    def is_recording(self) -> bool:
+        with self._lock:
+            return bool(self._axis_recorder is not None and self._axis_recorder.recording)
+
+    @property
+    def recorded_count(self) -> int:
+        with self._lock:
+            return int(self._axis_recorder.recorded_count) if self._axis_recorder else int(self._last_recorded_count)
+
+    @property
+    def axis_recorder(self) -> AxisRecorder | None:
+        with self._lock:
+            return self._axis_recorder
+
+    def _on_resource_cache_clear(self) -> None:
+        clear_map_cache()
+        self._card_detector.clear_cache()
+        with self._lock:
+            self._projector_cache.clear()
+            self._current_projector = None
+
+    # ---- Background Lifecycle & Hotkeys ----
+    def start_background(self) -> None:
+        """Start capture/clock pump and global hotkeys (safe in offline no-window mode)."""
+        with self._lock:
+            if self._bg_started:
+                return
+            self._bg_started = True
+        if self._enable_hotkeys:
+            self._start_hotkeys()
+        if self._auto_update_resources:
+            self._resource_manager.start_background(
+                report=lambda res: self._event_bus.publish("resources_updated", **res)
+            )
+        self._clock_pump.start()
+
+    def shutdown(self) -> None:
+        """Cleanly stop recorder, scheduler, clock pump, capture bus, hotkeys, OCR, and touch."""
+        steps: list[tuple[str, Any]] = [
+            ("stop_recording", self.stop_recording),
+            ("stop_run", self.stop_run),
+            ("clock_pump.stop", self._clock_pump.stop),
+            ("ocr_service.close", self._ocr_service.close),
+        ]
+        if self._hotkey_manager is not None:
+            steps.append(("hotkey_manager.stop", self._hotkey_manager.stop))
+        if self._owns_touch and self._touch is not None and hasattr(self._touch, "close"):
+            steps.append(("touch.close", self._touch.close))
+        for label, fn in steps:
+            try:
+                fn()
+            except Exception:
+                logger.debug("%s during shutdown failed", label, exc_info=True)
+        if self._owns_touch:
+            self._touch = None
+        with self._lock:
+            self._bg_started = False
+
+    def _start_hotkeys(self) -> None:
+        try:
+            mgr = self._hotkey_manager or GlobalHotkeyManager()
+            self._hotkey_manager = mgr
+            mgr.register("F5", self._on_hotkey_f5)
+            mgr.register("F6", self._on_hotkey_f6)
+            mgr.start()
+        except Exception as exc:
+            logger.info("Global hotkeys disabled (%r)", exc)
+
+    def _on_hotkey_f5(self) -> None:
+        try:
+            self.mark_current_frame()
+        except Exception:
+            logger.exception("F5 hotkey handler failed")
+
+    def _on_hotkey_f6(self) -> None:
+        try:
+            self.toggle_manual_pause()
+        except Exception:
+            logger.exception("F6 hotkey handler failed")
+
+    # ---- State & Frame Snapshots ----
+    def get_state_dict(self) -> dict[str, Any]:
+        store = self._state_store.to_dict()
+        with self._lock:
+            doc, axis_path = self._doc, self._axis_path
+            running, recording, recorded_count = self.is_running, self.is_recording, self.recorded_count
+        return {
+            **store,
+            "running": running,
+            "recording": recording,
+            "recorded_count": recorded_count,
+            "axis_path": axis_path,
+            "axis": doc.model_dump(mode="json", by_alias=True) if doc is not None else None,
+            "custom_bindings": self._card_detector.list_custom_bindings(),
+            "game_window_found": self._clock_pump.game_window_found,
+            "resources": self._resource_manager.status(),
+        }
+
+    def get_frame_dict(self) -> dict[str, Any]:
+        return self._clock_pump.get_frame_dict()
+
+    # ---- Axis CRUD & Import/Export ----
+    def list_axes(self) -> list[dict[str, Any]]:
+        return list_axis_files(self._axes_dir)
+
+    def _resolve_axis_path(self, path: str) -> str:
+        raw = str(path or "").strip()
+        if not raw:
+            raise ValueError("轴文件路径不能为空")
+        if os.path.isabs(raw) or os.path.exists(raw):
+            return os.path.abspath(raw)
+        candidate = os.path.join(self._axes_dir, raw)
+        return os.path.abspath(candidate if os.path.exists(candidate) else raw)
+
+    def _resolve_projector(self, stage_code: str) -> MapProjector | None:
+        code = str(stage_code or "").strip()
+        if not code:
+            return None
+        with self._lock:
+            if code in self._projector_cache:
+                return self._projector_cache[code]
+        try:
+            proj = MapProjector.from_code(code, levels_path=self._levels_path)
+        except (FileNotFoundError, KeyError, ValueError) as exc:
+            logger.debug("Map payload unavailable for stage %r: %r", code, exc)
+            return None
+        with self._lock:
+            self._projector_cache[code] = proj
+        return proj
+
+    def get_map_payload(self, stage_code: str) -> dict[str, Any] | None:
+        proj = self._resolve_projector(stage_code)
+        return proj.to_web_payload() if proj is not None else None
+
+    def _apply_doc(
+        self,
+        doc: AxisDocument,
+        *,
+        axis_path: str | None,
+        event_kind: str,
+        event_path: str | None = None,
+        preserve_path: bool = False,
+        reset_results: bool = False,
+    ) -> dict[str, Any] | None:
+        for action in doc.actions:
+            if action.when and action.when.strip():
+                validate_condition(action.when)
+        doc.ensure_unique_ids()
+        proj = self._resolve_projector(doc.meta.stage_code)
+
+        with self._lock:
+            self._doc = doc
+            if not preserve_path:
+                self._axis_path = axis_path
+            self._current_projector = proj
+            scheduler, running = self._scheduler, self.is_running
+
+        self._card_detector.set_scope(doc.referenced_units())
+        if reset_results and not running:
+            self._state_store.reset_results()
+            self._state_store.set_error("")
+        if running and scheduler is not None:
+            scheduler.projector = proj
+            scheduler.hot_update_axis(doc)
+        elif not running:
+            self._clock_pump.switch_clock(doc.settings.clock_mode, doc, preserve_frame=True)
+
+        extra: dict[str, Any] = {"path": event_path} if event_kind == "axis_loaded" else {}
+        self._event_bus.publish(
+            event_kind,
+            name=doc.meta.name,
+            stage_code=doc.meta.stage_code,
+            action_count=len(doc.actions),
+            **extra,
+        )
+        return proj.to_web_payload() if proj is not None else None
+
+    def load_axis_file(self, path: str) -> tuple[AxisDocument, list[str], dict[str, Any] | None]:
+        resolved = self._resolve_axis_path(path)
+        if not os.path.isfile(resolved):
+            raise FileNotFoundError(f"找不到轴文件：{resolved}")
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext == ".xlsx":
+            doc, warnings = import_waa_xlsx(resolved)
+            axis_path = None
+        elif ext == ".json":
+            doc, warnings, axis_path = load_axis_json(resolved), [], resolved
+        else:
+            raise ValueError(f"不支持的轴文件格式：{ext}（仅支持 .json / .xlsx）")
+        map_payload = self._apply_doc(
+            doc, axis_path=axis_path, event_kind="axis_loaded", event_path=resolved, reset_results=True
+        )
+        return doc, warnings, map_payload
+
+    def new_axis(self, name: str, stage_code: str) -> tuple[AxisDocument, dict[str, Any] | None]:
+        doc = AxisDocument(
+            meta=AxisMeta(name=(name or "").strip() or "新建轴", stage_code=(stage_code or "").strip())
+        )
+        map_payload = self._apply_doc(doc, axis_path=None, event_kind="axis_updated", reset_results=True)
+        return doc, map_payload
+
+    def update_current_axis(self, doc: AxisDocument) -> tuple[AxisDocument, dict[str, Any] | None]:
+        map_payload = self._apply_doc(
+            doc, axis_path=None, event_kind="axis_updated", preserve_path=True, reset_results=False
+        )
+        return doc, map_payload
+
+    def save_current_axis(self, path: str | None = None, doc: AxisDocument | None = None) -> str:
+        if doc is not None:
+            self.update_current_axis(doc)
+        with self._lock:
+            cur_doc, cur_path = self._doc, self._axis_path
+        if cur_doc is None:
+            raise ValueError("当前没有可保存的轴文档")
+
+        if path is not None and str(path).strip():
+            raw = str(path).strip()
+            if not os.path.isabs(raw) and not raw.lower().endswith(".json"):
+                raw += ".json"
+            target = os.path.abspath(raw if os.path.isabs(raw) else os.path.join(self._axes_dir, raw))
+        elif cur_path and cur_path.lower().endswith(".json"):
+            target = os.path.abspath(cur_path)
+        else:
+            stem = _sanitize_filename(cur_doc.meta.name or cur_doc.meta.stage_code, "axis")
+            target = os.path.abspath(os.path.join(self._axes_dir, f"{stem}.json"))
+
+        save_axis_json(cur_doc, target)
+        with self._lock:
+            self._axis_path = target
+        self._event_bus.publish("axis_saved", path=target)
+        return target
+
+    def import_json_text(self, raw: str) -> tuple[AxisDocument, dict[str, Any] | None]:
+        doc = parse_axis_json(raw)
+        map_payload = self._apply_doc(
+            doc, axis_path=None, event_kind="axis_loaded", event_path=None, reset_results=True
+        )
+        return doc, map_payload
+
+    def import_xlsx_file(self, path: str) -> tuple[AxisDocument, list[str], dict[str, Any] | None]:
+        resolved = self._resolve_axis_path(path)
+        doc, warnings = import_waa_xlsx(resolved)
+        map_payload = self._apply_doc(
+            doc, axis_path=None, event_kind="axis_loaded", event_path=resolved, reset_results=True
+        )
+        return doc, warnings, map_payload
+
+    def export_report(self, path: str | None = None) -> str:
+        with self._lock:
+            doc = self._doc
+        if doc is None:
+            raise ValueError("当前没有已加载的轴，无法导出战报")
+        if path is not None and str(path).strip():
+            target = os.path.abspath(str(path).strip())
+        else:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stem = _sanitize_filename(doc.meta.name or doc.meta.stage_code, "axis")
+            target = os.path.join(app_root(), "out", "reports", f"{stem}_{stamp}_report.xlsx")
+        saved = export_report_xlsx(doc, self._state_store.snapshot().results, target)
+        self._event_bus.publish("report_exported", path=saved)
+        return saved
+
+    # ---- Clock Calibration & Execution Controls ----
+    def calibrate_clock(
+        self, frame: int | None = None, offset: int | None = None, mode: str | None = None
+    ) -> None:
+        self._clock_pump.calibrate(
+            frame=frame, offset=offset, mode=mode, doc=self._doc, allow_mode_switch=not self.is_running
+        )
+
+    def _ensure_touch(self) -> Any:
+        if self._touch is None:
+            self._touch = TouchDevice()
+            self._owns_touch = True
+        return self._touch
+
+    def start_run(self, start_frame: int | None = None, clock_mode: str | None = None) -> None:
+        if self.is_recording:
+            self.stop_recording()
+        with self._lock:
+            if self._doc is None:
+                raise RuntimeError("请先新建或加载轴文件后再开始运行")
+            if self.is_running:
+                raise RuntimeError("轴已在运行中")
+            bus = self._clock_pump.capture_bus
+            if bus is None:
+                raise RuntimeError("未检测到游戏窗口，无法启动自动执行")
+            doc, projector, hwnd = self._doc, self._current_projector, self._clock_pump.hwnd
+
+        mode_str = str(clock_mode or doc.settings.clock_mode).strip().lower()
+        if mode_str not in VALID_CLOCK_MODES:
+            raise ValueError(f"不支持的时钟模式：{mode_str!r}")
+        self._clock_pump.switch_clock(
+            mode_str,  # type: ignore[arg-type]
+            doc,
+            preserve_frame=start_frame is None,
+            arm_frame=int(start_frame) if start_frame is not None else None,
+            reset_offset=start_frame is not None,
+        )
+        self._card_detector.preload(scope_units=doc.referenced_units())
+
+        verifier = ActionVerifier(card_detector=self._card_detector)
+        primitives = ActionPrimitives(
+            touch=self._ensure_touch(),
+            input_win32=input_win32,
+            frame_provider=bus,
+            state_store=self._state_store,
+            card_detector=self._card_detector,
+            verifier=verifier,
+            event_bus=self._event_bus,
+        )
+        recorder = RunRecorder()
+        unsub = self._event_bus.subscribe(recorder.record_event)
+        scheduler = AxisScheduler(
+            doc=doc,
+            state_store=self._state_store,
+            event_bus=self._event_bus,
+            clock=self._clock_pump.clock,
+            primitives=primitives,
+            verifier=verifier,
+            ocr_service=self._ocr_service,
+            projector=projector,
+            recorder=recorder,
+            hwnd=hwnd,
+            is_foreground_fn=is_foreground,
+            focus_window_fn=focus_window,
+        )
+        self._clock_pump.set_entry_pause(doc.settings.entry_pause, on_pause=primitives.tap_space)
+        self._clock_pump.set_clock_tick_callback(
+            lambda clk: None if recorder.closed else recorder.record_clock_row(clk)
+        )
+
+        t = threading.Thread(
+            target=self._run_worker,
+            args=(scheduler, primitives, doc, start_frame, recorder, unsub),
+            name="waa-scheduler",
+            daemon=True,
+        )
+        with self._lock:
+            self._recorder, self._recorder_unsub, self._scheduler, self._run_thread = (
+                recorder,
+                unsub,
+                scheduler,
+                t,
+            )
+        t.start()
+
+    def _run_worker(
+        self,
+        scheduler: AxisScheduler,
+        primitives: ActionPrimitives,
+        doc: AxisDocument,
+        start_frame: int | None,
+        recorder: RunRecorder,
+        unsub: Any,
+    ) -> None:
+        session_log_path: str | None = None
+        with self._lock:
+            axis_path = self._axis_path
+        try:
+            try:
+                session_log_path = start_session_log(prefix="run")
+            except Exception:
+                logger.debug("start_session_log failed", exc_info=True)
+            logger.info(
+                "=== WAA run start | version=%s (%s) | axis=%s | start_frame=%s | clock=%s | log=%s ===",
+                __version__,
+                VERSION_CHANNEL,
+                axis_path or "(未保存/内存轴)",
+                start_frame,
+                self._clock_pump.clock_mode,
+                session_log_path or "-",
+            )
+            with HighResTimer(1):
+                if start_frame is None and not self._state_store.clock().in_battle:
+                    if not self._enter_battle_from_squad(scheduler, primitives):
+                        return
+                if scheduler.stop_event.is_set():
+                    return
+
+                ep = self._clock_pump.entry_pause
+                if doc.settings.entry_pause.enabled and ep is not None and not ep.done:
+                    self._state_store.set_phase("等待开局抢暂停")
+                    ep_deadline = time.perf_counter() + 4.0
+                    while (
+                        not ep.done
+                        and time.perf_counter() < ep_deadline
+                        and not scheduler.stop_event.is_set()
+                    ):
+                        hybrid_sleep(0.02)
+                if scheduler.stop_event.is_set():
+                    return
+
+                if doc.settings.default_2x:
+                    primitives.ensure_speed(2)
+                if doc.settings.start_pause:
+                    ep_paused = bool(
+                        ep is not None
+                        and (
+                            (ep.last_event is not None and ep.last_event.paused)
+                            or (ep.pressed and not primitives.is_running())
+                        )
+                    )
+                    if ep_paused:
+                        primitives.mark_paused_trusted()
+                    elif (
+                        self._clock_pump.last_speed_white
+                        and self._state_store.clock().in_battle
+                        and primitives.is_running()
+                    ):
+                        primitives.tap_space()
+                    scheduler.pause_manual()
+                scheduler.run(start_frame=start_frame, stay_alive_on_complete=True)
+        except Exception as exc:
+            logger.exception("Scheduler worker crashed: %r", exc)
+            self._state_store.set_error(f"调度器异常：{exc}")
+            self._state_store.set_phase("异常停止")
+        finally:
+            self._clock_pump.set_entry_pause(None)
+            for fn in (unsub, recorder.close):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            with self._lock:
+                if self._recorder is recorder:
+                    self._clock_pump.set_clock_tick_callback(None)
+                    self._recorder = self._recorder_unsub = None
+                if self._scheduler is scheduler:
+                    self._scheduler = None
+            snap = self._state_store.snapshot()
+            logger.info(
+                "=== WAA run end | version=%s (%s) | phase=%s | axis=%s | error=%s ===",
+                __version__,
+                VERSION_CHANNEL,
+                snap.phase,
+                axis_path or "(未保存/内存轴)",
+                snap.error or "-",
+            )
+            try:
+                stop_session_log()
+            except Exception:
+                logger.debug("stop_session_log failed", exc_info=True)
+
+    def _save_no_hud_screenshot(self) -> str | None:
+        pkt = self._clock_pump.latest_packet()
+        if pkt is None or pkt.bgr is None or getattr(pkt.bgr, "size", 0) == 0:
+            return None
+        debug_dir = os.path.join(app_root(), "out", "debug")
+        os.makedirs(debug_dir, exist_ok=True)
+        path = os.path.join(debug_dir, "axis_no_hud.png")
+        try:
+            img = pkt.bgr.copy()
+            ok, encoded = cv2.imencode(".png", img)
+            if ok:
+                encoded.tofile(path)
+                return path
+        except Exception as exc:
+            logger.debug("Failed to save axis_no_hud.png: %r", exc)
+        return None
+
+    def _enter_battle_from_squad(
+        self,
+        scheduler: AxisScheduler,
+        primitives: ActionPrimitives,
+        *,
+        max_clicks: int = 3,
+        timeout_s: float = 15.0,
+        click_wait_s: float = 2.0,
+    ) -> bool:
+        if self._state_store.clock().in_battle:
+            return True
+
+        pkt = self._clock_pump.latest_packet()
+        if pkt is None or pkt.bgr is None:
+            msg = "未获取到游戏画面，无法自动进图"
+            logger.error(msg)
+            self._state_store.set_error(msg)
+            self._state_store.set_phase("进图失败")
+            self._event_bus.publish("enter_battle_failed", reason="no_frame", message=msg)
+            return False
+
+        btn = self._stage_detector.find_start_button(
+            pkt.bgr,
+            ocr_service=self._ocr_service,
+            use_ocr_fallback=True,
+        )
+        if btn is None:
+            if self._state_store.clock().in_battle:
+                return True
+            msg = "当前不在战斗中，也未检测到「开始行动」按钮（请先进入编队界面或战斗内）"
+            logger.error(msg)
+            self._state_store.set_error(msg)
+            self._state_store.set_phase("进图失败")
+            self._event_bus.publish(
+                "enter_battle_failed",
+                reason="not_squad_or_battle",
+                message=msg,
+            )
+            return False
+
+        hwnd = self._clock_pump.hwnd
+        overall_deadline = time.perf_counter() + max(0.05, float(timeout_s))
+        clicks = 0
+        left_squad = False
+
+        self._state_store.set_phase("自动进图：点击开始行动")
+        while time.perf_counter() < overall_deadline and not scheduler.stop_event.is_set():
+            if self._state_store.clock().in_battle:
+                return True
+
+            if not left_squad and clicks < max(1, int(max_clicks)):
+                if hwnd > 0 and not is_foreground(hwnd):
+                    if not focus_window(hwnd):
+                        msg = "无法将游戏窗口切至前台，已取消自动进图（避免误点其他窗口）"
+                        logger.error(msg)
+                        self._state_store.set_error(msg)
+                        self._state_store.set_phase("进图失败")
+                        self._event_bus.publish(
+                            "enter_battle_failed",
+                            reason="focus_failed",
+                            message=msg,
+                        )
+                        return False
+
+                clicks += 1
+                logger.info(
+                    "自动进图点击「开始行动」第 %d/%d 次 ratio=(%.3f, %.3f)",
+                    clicks,
+                    max_clicks,
+                    btn[0],
+                    btn[1],
+                )
+                primitives.click_start_operation(btn)
+                self._state_store.set_phase(f"等待进图（第 {clicks}/{max_clicks} 次点击）")
+
+                step_deadline = min(overall_deadline, time.perf_counter() + max(0.0, float(click_wait_s)))
+                while time.perf_counter() < step_deadline and not scheduler.stop_event.is_set():
+                    if self._state_store.clock().in_battle:
+                        return True
+                    hybrid_sleep(0.05)
+
+                if self._state_store.clock().in_battle or scheduler.stop_event.is_set():
+                    return bool(self._state_store.clock().in_battle)
+
+                cur_pkt = self._clock_pump.latest_packet()
+                if cur_pkt is None or cur_pkt.bgr is None:
+                    left_squad = True
+                else:
+                    next_btn = self._stage_detector.find_start_button(
+                        cur_pkt.bgr,
+                        ocr_service=self._ocr_service,
+                        use_ocr_fallback=True,
+                    )
+                    if next_btn is None:
+                        left_squad = True
+                        self._state_store.set_phase("等待进图（已离开编队界面）")
+                    else:
+                        btn = next_btn
+            else:
+                hybrid_sleep(0.05)
+
+        if self._state_store.clock().in_battle:
+            return True
+        if scheduler.stop_event.is_set():
+            return False
+
+        saved = self._save_no_hud_screenshot()
+        msg = (
+            f"等待进入战斗超时（{timeout_s:.0f}s 未检测到战斗 HUD）"
+            + (f"，已保存截图：{saved}" if saved else "")
+        )
+        logger.error(msg)
+        self._state_store.set_error(msg)
+        self._state_store.set_phase("进图失败")
+        self._event_bus.publish(
+            "enter_battle_failed",
+            reason="timeout",
+            screenshot=saved,
+            message=msg,
+        )
+        return False
+
+    def stop_run(self) -> None:
+        with self._lock:
+            scheduler, t = self._scheduler, self._run_thread
+        if scheduler is not None:
+            scheduler.request_stop()
+        if t is not None and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=5.0)
+        with self._lock:
+            if self._run_thread is t:
+                self._run_thread = None
+            if self._scheduler is scheduler:
+                self._scheduler = None
+        self._state_store.set_manual_paused(False)
+
+    def _set_manual_pause(self, paused: bool | None) -> bool:
+        with self._lock:
+            scheduler = self._scheduler
+        if scheduler is not None:
+            if paused is None:
+                return scheduler.toggle_manual_pause()
+            (scheduler.pause_manual if paused else scheduler.resume_manual)()
+            return paused
+        target = (not self._state_store.snapshot().manual_paused) if paused is None else paused
+        self._state_store.set_manual_paused(target)
+        self._event_bus.publish("manual_pause_requested" if target else "manual_resume_requested")
+        return target
+
+    def pause_run(self) -> None:
+        self._set_manual_pause(True)
+
+    def resume_run(self) -> None:
+        self._set_manual_pause(False)
+
+    def toggle_manual_pause(self) -> bool:
+        return self._set_manual_pause(None)
+
+    def _pause_game_in_observe_mode(self) -> None:
+        """Lightly tap pause during pure observation mode when F5 has pause_on_mark=True."""
+        hwnd = self._clock_pump.hwnd
+        if hwnd > 0 and not is_foreground(hwnd):
+            focus_window(hwnd)
+        try:
+            touch = self._ensure_touch()
+        except Exception as exc:
+            logger.debug("Observe-mode F5 pause skipped (touch unavailable): %r", exc)
+            return
+        prim = ActionPrimitives(
+            touch=touch,
+            input_win32=input_win32,
+            frame_provider=self._clock_pump.capture_bus,
+            state_store=self._state_store,
+            geometry=self._clock_pump.latest_geom(),
+            event_bus=self._event_bus,
+        )
+        try:
+            prim._click_pause()
+        except Exception as exc:
+            logger.debug("Observe-mode F5 pause tap failed: %r", exc)
+
+    def mark_current_frame(self) -> tuple[AxisAction, int]:
+        """F5: record current logical frame as a new action on the current axis."""
+        frame = int(self._state_store.clock().frame)
+        action = AxisAction(frame=frame, kind="noop", enabled=True, note="F5记帧")
+        with self._lock:
+            if self._doc is None:
+                self._doc = AxisDocument(meta=AxisMeta(name="打轴记录"))
+            self._doc.actions.append(action)
+            self._doc.ensure_unique_ids()
+            doc, scheduler, running = self._doc, self._scheduler, self.is_running
+        if running and scheduler is not None:
+            scheduler.hot_update_axis(doc)
+            if doc.settings.pause_on_mark and not scheduler.manual_pause_event.is_set():
+                self.pause_run()
+        elif doc.settings.pause_on_mark:
+            clk = self._state_store.clock()
+            hud = self._state_store.hud()
+            game_running = clk.running if clk.running is not None else hud.running
+            if clk.in_battle and game_running is True:
+                self._pause_game_in_observe_mode()
+        self._event_bus.publish("frame_marked", frame=frame, action=action.model_dump(mode="json"))
+        return action, frame
+
+    # ---- Automatic Axis Recording ----
+    def _on_recorded_action(self, action: AxisAction) -> None:
+        with self._lock:
+            if self._doc is None:
+                self._doc = AxisDocument(meta=AxisMeta(name="录轴记录"))
+            actions = self._doc.actions
+            idx = next((i for i, a in enumerate(actions) if a.frame > action.frame), len(actions))
+            actions.insert(idx, action)
+            self._doc.ensure_unique_ids()
+            proj, rec = self._current_projector, self._axis_recorder
+            count = rec.recorded_count if rec is not None else (self._last_recorded_count + 1)
+            self._last_recorded_count = count
+
+        if action.kind == "deploy" and action.unit:
+            tile_pos = view_front = view_side = None
+            if proj is not None and action.pos:
+                try:
+                    tile_pos, view_front, view_side = proj.query(action.pos)
+                except Exception:
+                    logger.debug("Projector query failed for recorded pos=%r", action.pos)
+            self._state_store.add_deployed(
+                DeployedUnit(
+                    unit=action.unit, alias=action.alias, pos=action.pos,
+                    tile_pos=tile_pos, view_front=view_front, view_side=view_side, direction=action.dir,
+                )
+            )
+        elif action.kind == "retreat":
+            if action.unit:
+                self._state_store.remove_deployed(action.unit)
+            elif action.pos:
+                self._state_store.set_deployed([d for d in self._state_store.deployed() if d.pos != action.pos])
+
+        self._event_bus.publish(
+            "record_op", action=action.model_dump(mode="json", by_alias=True), recorded_count=count
+        )
+
+    def _get_recorder_projector(self) -> MapProjector | None:
+        with self._lock:
+            return self._current_projector
+
+    def _get_recorder_scope(self) -> list[str] | None:
+        with self._lock:
+            return (self._doc.referenced_units() or None) if self._doc is not None else None
+
+    def start_recording(self) -> dict[str, Any]:
+        """Start passive low-level input recording into the current axis document."""
+        with self._lock:
+            if self.is_running:
+                raise RuntimeError("轴正在运行中，请先停止再录轴")
+            if self.is_recording:
+                return {"recording": True, "recorded_count": self.recorded_count}
+            if self._doc is None:
+                self._doc = AxisDocument(meta=AxisMeta(name="录轴记录"))
+                self._axis_path = None
+            recorder = AxisRecorder(
+                state_store=self._state_store,
+                get_frame_fn=self._clock_pump.latest_frame,
+                get_geom_fn=self._clock_pump.latest_geom,
+                card_detector=self._card_detector,
+                projector_fn=self._get_recorder_projector,
+                ocr_service=self._ocr_service,
+                on_action=self._on_recorded_action,
+                listener=self._input_listener,
+                scope_units_fn=self._get_recorder_scope,
+            )
+            self._axis_recorder, self._last_recorded_count = recorder, 0
+
+        try:
+            recorder.start()
+        except Exception:
+            with self._lock:
+                if self._axis_recorder is recorder:
+                    self._axis_recorder = None
+            raise
+        self._event_bus.publish("record_start", recording=True, recorded_count=0)
+        return {"recording": True, "recorded_count": 0}
+
+    def stop_recording(self) -> dict[str, Any]:
+        """Stop passive input recording and release low-level OS hooks."""
+        with self._lock:
+            recorder, self._axis_recorder = self._axis_recorder, None
+        if recorder is None:
+            return {"recording": False, "recorded_count": self._last_recorded_count}
+        was_recording = recorder.recording
+        recorder.stop()
+        count = int(recorder.recorded_count)
+        with self._lock:
+            self._last_recorded_count = count
+        if was_recording:
+            self._event_bus.publish("record_stop", recording=False, recorded_count=count)
+        return {"recording": False, "recorded_count": count}
+
+    # ---- Preview, Custom Card Bindings, Resources & Diagnostics ----
+    def get_preview_jpeg(self) -> bytes | None:
+        return self._clock_pump.get_preview_jpeg()
+
+    def bind_card_crop(self, unit: str, x: int, y: int, w: int, h: int) -> list[str]:
+        crop = self._clock_pump.crop_latest_frame(x, y, w, h)
+        self._card_detector.bind_custom_template(unit, crop)
+        bindings = self._card_detector.list_custom_bindings()
+        self._event_bus.publish("card_bound", unit=unit, bindings=bindings)
+        return bindings
+
+    def unbind_card(self, unit: str) -> list[str]:
+        self._card_detector.clear_custom_template(unit)
+        bindings = self._card_detector.list_custom_bindings()
+        self._event_bus.publish("card_unbound", unit=unit, bindings=bindings)
+        return bindings
+
+    def update_resources(
+        self, force: bool = True, mirror: str | None = None, async_run: bool = False
+    ) -> dict[str, Any]:
+        if self.is_running:
+            return {"status": "error", "message": "轴正在运行，请先停止后再更新资源"}
+
+        def on_progress(prog: Any) -> None:
+            if isinstance(prog, dict):
+                self._event_bus.publish("resource_progress", **prog)
+            else:
+                self._event_bus.publish("resource_progress", progress=prog)
+
+        def on_complete(result: Any, *, emit_done: bool = False) -> dict[str, Any]:
+            payload = dict(result) if isinstance(result, dict) else {"status": "ok"}
+            if payload.get("status") in ("cloned", "updated", "up-to-date"):
+                self._on_resource_cache_clear()
+            self._event_bus.publish("resources_updated", **payload)
+            if emit_done:
+                self._event_bus.publish("resource_done", **payload)
+            return payload
+
+        if async_run and hasattr(self._resource_manager, "start_update_async"):
+            raw_started = _call_compatible(
+                self._resource_manager.start_update_async,
+                force=force,
+                mirror=mirror,
+                on_progress=on_progress,
+                on_done=lambda res: on_complete(res, emit_done=True),
+            )
+            started = bool(raw_started.get("started")) if isinstance(raw_started, dict) else bool(raw_started)
+            return {"started": started, "status": "running" if started else "busy"}
+
+        result = _call_compatible(
+            self._resource_manager.update, force=force, mirror=mirror, on_progress=on_progress
+        )
+        return on_complete(result, emit_done=False)
+
+    def run_selftest(self) -> dict[str, Any]:
+        """Run non-destructive environment & asset checks for `--selftest` / UI diagnostics."""
+        return run_runtime_selftest(
+            resource_manager=self._resource_manager, ocr_service=self._ocr_service
+        )

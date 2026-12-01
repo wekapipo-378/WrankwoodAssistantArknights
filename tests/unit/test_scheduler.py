@@ -1,0 +1,1679 @@
+"""Offline unit tests for AxisScheduler and WaaRuntime (Phase 4b)."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from typing import Any
+
+import numpy as np
+import pytest
+
+from waa.clock import EntryPause
+from waa.domain.axis import AxisAction, AxisDocument, AxisSettings, EntryPauseConfig, RateEvent
+from waa.domain.geometry import ViewportGeometry
+from waa.domain.state import (
+    ClockSnapshot,
+    DeployedUnit,
+    FramePacket,
+    HudSnapshot,
+    OcrSnapshot,
+    RoiTick,
+)
+from waa.engine import (
+    ActionPrimitives,
+    ActionVerifier,
+    AxisScheduler,
+    BattleStateStore,
+    EventBus,
+    WaaRuntime,
+)
+from waa.engine.clock_pump import ClockPump
+from waa.engine.primitives import (
+    CARD_CLICK_WAIT,
+    DRAG_MIDDLE_WAIT,
+    RETREAT_KEY,
+    SKILL_KEY,
+    VK_SPACE,
+)
+from waa.engine.scheduler import build_rate_events, rebuild_deployed_stack, trim_rate_events
+from waa.platform.capture_bus import CaptureBus
+
+
+class FakeTouch:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, int, int]] = []
+
+    def tap(self, x: int, y: int) -> None:
+        self.events.append(("tap", int(x), int(y)))
+
+    def click(self, x: int, y: int, hold_ms: int = 30) -> None:
+        self.events.append(("click", int(x), int(y)))
+
+    def touch_down(self, x: int, y: int) -> None:
+        self.events.append(("down", int(x), int(y)))
+
+    def touch_move(self, x: int, y: int) -> None:
+        self.events.append(("move", int(x), int(y)))
+
+    def touch_up(self, x: int, y: int) -> None:
+        self.events.append(("up", int(x), int(y)))
+
+
+class FakeInputWin32:
+    def __init__(self, on_key_down: Any = None) -> None:
+        self.keys_down: list[int] = []
+        self.keys_up: list[int] = []
+        self.cursor_moves: list[tuple[int, int]] = []
+        self.mouse_clicks: list[tuple[int, int]] = []
+        self._on_key_down = on_key_down
+
+    def key_down(self, vk: int) -> None:
+        self.keys_down.append(int(vk))
+        if self._on_key_down is not None:
+            self._on_key_down(int(vk))
+
+    def key_up(self, vk: int) -> None:
+        self.keys_up.append(int(vk))
+
+    def set_cursor(self, x: int, y: int) -> None:
+        self.cursor_moves.append((int(x), int(y)))
+
+    def mouse_click(self, x: int, y: int) -> None:
+        self.mouse_clicks.append((int(x), int(y)))
+
+
+class FakeClock:
+    def __init__(self, frame: int = 0, *, in_battle: bool = True, running: bool = False) -> None:
+        self._seq = 1
+        self._snap = ClockSnapshot(
+            pkt_seq=1,
+            sample_ts=1.0,
+            frame=frame,
+            in_battle=in_battle,
+            armed=True,
+            running=running,
+            speed_m=1.0,
+            bullet=False,
+            source="fake",
+        )
+        self.rate_events: list[RateEvent] = []
+        self.rate_callback: Any = None
+
+    def set_state(
+        self,
+        *,
+        frame: int | None = None,
+        in_battle: bool | None = None,
+        out_of_battle_s: float | None = None,
+        running: bool | None = None,
+        bullet: bool | None = None,
+        store: BattleStateStore | None = None,
+    ) -> ClockSnapshot:
+        self._seq += 1
+        cur = self._snap
+        self._snap = ClockSnapshot(
+            pkt_seq=self._seq,
+            sample_ts=cur.sample_ts + 0.05,
+            frame=cur.frame if frame is None else int(frame),
+            uncertainty=0,
+            in_battle=cur.in_battle if in_battle is None else bool(in_battle),
+            out_of_battle_s=cur.out_of_battle_s
+            if out_of_battle_s is None
+            else float(out_of_battle_s),
+            armed=True,
+            running=cur.running if running is None else running,
+            speed_m=cur.speed_m,
+            bullet=cur.bullet if bullet is None else bool(bullet),
+            source="fake",
+        )
+        if store is not None:
+            hud = HudSnapshot(
+                pkt_seq=self._seq,
+                sample_ts=self._snap.sample_ts,
+                running=self._snap.running,
+                pause_drawn=self._snap.in_battle,
+                speed_m=self._snap.speed_m,
+                bullet=self._snap.bullet,
+                speed_drawn=self._snap.in_battle,
+            )
+            store.update_tick(hud, self._snap)
+        return self._snap
+
+    def on_tick(self, tick: Any, hud: HudSnapshot) -> ClockSnapshot:
+        return self._snap
+
+    def snapshot(self) -> ClockSnapshot:
+        return self._snap
+
+    def arm(self, frame: int = 0) -> None:
+        self.set_state(frame=frame)
+
+    def resync(self) -> None:
+        pass
+
+    def advance_blind(self, frames: int = 1) -> int:
+        self.set_state(frame=self._snap.frame + int(frames))
+        return self._snap.frame
+
+    def wait_settled(self, min_seq: int, timeout_s: float = 0.5) -> ClockSnapshot:
+        return self._snap
+
+    def set_rate_events(self, events: list[RateEvent]) -> None:
+        self.rate_events = list(events)
+
+    def rate_events_done(self) -> bool:
+        return True
+
+    def set_rate_callback(self, cb: Any) -> None:
+        self.rate_callback = cb
+
+
+class FakeProjector:
+    def __init__(self, mapping: dict[str, tuple[tuple[int, int], tuple[float, float], tuple[float, float]]]) -> None:
+        self._map = mapping
+
+    def query(self, pos: str) -> tuple[tuple[int, int], tuple[float, float], tuple[float, float]]:
+        return self._map[pos]
+
+
+class FakeOcrService:
+    def __init__(
+        self,
+        *,
+        left_snap: OcrSnapshot | None = None,
+        right_snap: OcrSnapshot | None = None,
+    ) -> None:
+        self.left_snap = left_snap or OcrSnapshot(seq=1)
+        self.right_snap = right_snap or OcrSnapshot(seq=1)
+        self.calls: list[str] = []
+
+    def recognize_sync(
+        self,
+        frame_bgr: np.ndarray,
+        region: str = "both",
+        geom: ViewportGeometry | None = None,
+        timeout: float = 1.0,
+    ) -> OcrSnapshot:
+        self.calls.append(region)
+        if region == "left":
+            return self.left_snap
+        if region == "right":
+            return self.right_snap
+        return self.left_snap
+
+
+def _dummy_frame() -> FramePacket:
+    bgr = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bgr.setflags(write=False)
+    return FramePacket(
+        seq=1,
+        timespan_s=1.0,
+        mono_s=1.0,
+        bgr=bgr,
+        geom=ViewportGeometry.from_16_9(1280, 720),
+    )
+
+
+def _make_wired_scheduler(
+    doc: AxisDocument,
+    *,
+    frame: int = 100,
+    ocr_service: FakeOcrService | None = None,
+    projector: Any = None,
+    select_succeeds_at: set[tuple[int, int]] | None = None,
+    hwnd: int = 0,
+    is_foreground_fn: Any = None,
+    focus_window_fn: Any = None,
+) -> tuple[AxisScheduler, BattleStateStore, EventBus, FakeClock, FakeTouch, FakeInputWin32, ActionPrimitives]:
+    store = BattleStateStore()
+    bus = EventBus()
+    clock = FakeClock(frame=frame, in_battle=True, running=False)
+    clock.set_state(frame=frame, in_battle=True, running=False, bullet=False, store=store)
+
+    def _on_key_down(vk: int) -> None:
+        if vk in (SKILL_KEY, RETREAT_KEY):
+            clock.set_state(bullet=False, running=False, store=store)
+
+    inp = FakeInputWin32(on_key_down=_on_key_down)
+    touch = FakeTouch()
+    pkt = _dummy_frame()
+    verifier = ActionVerifier(card_detector=None)
+    primitives = ActionPrimitives(
+        touch=touch,
+        input_win32=inp,
+        frame_provider=lambda: pkt,
+        state_store=store,
+        verifier=verifier,
+        geometry=pkt.geom,
+        event_bus=bus,
+    )
+
+    # Wire select_while_paused to enter bullet time deterministically in offline tests
+    orig_select = primitives.select_while_paused
+    select_calls: list[tuple[int, int]] = []
+
+    def _mock_select(target_screen: tuple[int, int], *, pause_mode: str | None = None) -> None:
+        select_calls.append(target_screen)
+        orig_select(target_screen, pause_mode=pause_mode)
+        if select_succeeds_at is None or target_screen in select_succeeds_at:
+            clock.set_state(bullet=True, running=False, store=store)
+
+    primitives.select_while_paused = _mock_select  # type: ignore[method-assign]
+    primitives._test_select_calls = select_calls  # type: ignore[attr-defined]
+
+    # Fast deterministic exit_bullet_chain for offline tests
+    def _mock_exit_bullet() -> bool:
+        clock.set_state(bullet=False, running=False, store=store)
+        return True
+
+    primitives.exit_bullet_chain = _mock_exit_bullet  # type: ignore[method-assign]
+
+    sched = AxisScheduler(
+        doc=doc,
+        state_store=store,
+        event_bus=bus,
+        clock=clock,
+        primitives=primitives,
+        verifier=verifier,
+        ocr_service=ocr_service,  # type: ignore[arg-type]
+        projector=projector,
+        hwnd=hwnd,
+        is_foreground_fn=is_foreground_fn,
+        focus_window_fn=focus_window_fn,
+    )
+    return sched, store, bus, clock, touch, inp, primitives
+
+
+# ---- 1. Unit-panel Condition Tests (hp_cur < 100) ----
+
+
+def test_unit_panel_condition_false_deselects_and_skips_retreat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_1", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(
+                id="ret_1",
+                frame=100,
+                kind="retreat",
+                unit="桃金娘",
+                when="hp_cur < 100",
+            ),
+        ],
+    )
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    ocr = FakeOcrService(left_snap=OcrSnapshot(seq=2, name="桃金娘", hp_cur=150, hp_max=1000))
+
+    sched, store, _bus, _clk, touch, inp, primitives = _make_wired_scheduler(
+        doc, frame=100, ocr_service=ocr, projector=proj
+    )
+
+    deselect_called = 0
+    orig_deselect = primitives.deselect_unit
+
+    def _spy_deselect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal deselect_called
+        deselect_called += 1
+        return orig_deselect(*args, **kwargs)
+
+    primitives.deselect_unit = _spy_deselect  # type: ignore[method-assign]
+
+    results = sched.run(start_frame=100)
+
+    assert len(primitives._test_select_calls) >= 1  # type: ignore[attr-defined]
+    assert "left" in ocr.calls
+    assert RETREAT_KEY not in inp.keys_down
+    assert deselect_called >= 1
+    assert results["ret_1"].status == "skipped"
+    assert any(u.unit == "桃金娘" for u in store.deployed())
+
+
+def test_unit_panel_condition_true_executes_retreat_q(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_1", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(
+                id="ret_1",
+                frame=100,
+                kind="retreat",
+                unit="桃金娘",
+                when="hp_cur < 100",
+            ),
+        ],
+    )
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    ocr = FakeOcrService(left_snap=OcrSnapshot(seq=2, name="桃金娘", hp_cur=80, hp_max=1000))
+
+    sched, store, _bus, _clk, _touch, inp, primitives = _make_wired_scheduler(
+        doc, frame=100, ocr_service=ocr, projector=proj
+    )
+    results = sched.run(start_frame=100)
+
+    assert len(primitives._test_select_calls) >= 1  # type: ignore[attr-defined]
+    assert "left" in ocr.calls
+    assert RETREAT_KEY in inp.keys_down
+    assert results["ret_1"].status == "ok"
+    assert results["ret_1"].actual_frame == 100
+    assert not any(u.unit == "桃金娘" for u in store.deployed())
+
+
+# ---- 2. Pre-select Condition Tests (cost >= 15) ----
+
+
+def test_pre_select_condition_false_skips_without_selecting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_1", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="sk_1", frame=100, kind="skill", unit="桃金娘", when="cost >= 15"),
+        ],
+    )
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    ocr = FakeOcrService(right_snap=OcrSnapshot(seq=3, cost=10, deploy_left=5))
+
+    sched, _store, _bus, _clk, _touch, inp, primitives = _make_wired_scheduler(
+        doc, frame=100, ocr_service=ocr, projector=proj
+    )
+    results = sched.run(start_frame=100)
+
+    assert ocr.calls == ["right"]
+    assert primitives._test_select_calls == []  # type: ignore[attr-defined]
+    assert SKILL_KEY not in inp.keys_down
+    assert results["sk_1"].status == "skipped"
+
+
+def test_pre_select_condition_true_proceeds_to_skill(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_1", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="sk_1", frame=100, kind="skill", unit="桃金娘", when="cost >= 15"),
+        ],
+    )
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    ocr = FakeOcrService(right_snap=OcrSnapshot(seq=3, cost=22, deploy_left=5))
+
+    sched, _store, _bus, _clk, _touch, inp, primitives = _make_wired_scheduler(
+        doc, frame=100, ocr_service=ocr, projector=proj
+    )
+    results = sched.run(start_frame=100)
+
+    assert ocr.calls == ["right"]
+    assert len(primitives._test_select_calls) >= 1  # type: ignore[attr-defined]
+    assert SKILL_KEY in inp.keys_down
+    assert results["sk_1"].status == "ok"
+
+
+# ---- 3. Mid-run State Reconstruction & Rate Event Trimming ----
+
+
+def test_rebuild_deployed_stack_and_trim_rate_events() -> None:
+    proj = FakeProjector(
+        {
+            "A1": ((0, 6), (0.1, 0.8), (0.12, 0.8)),
+            "B2": ((1, 5), (0.2, 0.7), (0.22, 0.7)),
+            "C3": ((2, 4), (0.3, 0.6), (0.32, 0.6)),
+            "D4": ((3, 3), (0.4, 0.5), (0.42, 0.5)),
+        }
+    )
+    actions = [
+        AxisAction(id="a1", frame=30, kind="deploy", unit="桃金娘", pos="A1", dir="right"),
+        AxisAction(id="a2", frame=60, kind="deploy", unit="伊内丝", pos="B2", dir="left"),
+        AxisAction(id="a3", frame=120, kind="retreat", unit="桃金娘"),
+        AxisAction(id="a4", frame=150, kind="deploy", unit="Disabled", pos="C3", dir="up", enabled=False),
+        AxisAction(id="a5", frame=250, kind="deploy", unit="玛恩纳", pos="D4", dir="down"),
+        AxisAction(id="r1", frame=50, frame_end=100, kind="rate", rate_mode="manual", rate_percent=50.0),
+        AxisAction(id="r2", frame=110, frame_end=300, kind="rate", rate_mode="manual", rate_percent=80.0),
+    ]
+
+    stack = rebuild_deployed_stack(actions, start_frame=200, projector=proj)  # type: ignore[arg-type]
+    assert len(stack) == 1
+    assert stack[0] == DeployedUnit(
+        unit="伊内丝",
+        alias=None,
+        pos="B2",
+        tile_pos=(1, 5),
+        view_front=(0.2, 0.7),
+        view_side=(0.22, 0.7),
+        direction="left",
+    )
+
+    events, last = build_rate_events(actions)
+    assert last == 301
+    trimmed, trimmed_last = trim_rate_events(events, start_frame=200)
+    assert trimmed_last == 301
+    assert trimmed[0] == RateEvent(frame=200, rate_percent=80.0, action_id=None)
+    assert trimmed[1] == RateEvent(frame=301, rate_percent=None, action_id=None)
+
+    # Verify synthetic carry-over event (action_id=None) is never falsely recorded as ok
+    doc = AxisDocument(actions=actions)
+    sched, store, _bus, clk, _touch, _inp, _prim = _make_wired_scheduler(doc, frame=200, projector=proj)
+    sched._on_rate_event_applied(trimmed[0])
+    assert store.snapshot().results == {}
+    sched._on_rate_event_applied(RateEvent(frame=210, rate_percent=60.0, action_id="r2"))
+    assert store.snapshot().results["r2"].status == "ok"
+
+
+# ---- 4. Unnamed Device Fallback (view_front -> view_side) ----
+
+
+def test_unnamed_device_falls_back_to_view_side(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    proj = FakeProjector({"D2": ((1, 3), (0.30, 0.40), (0.35, 0.45))})
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="dev_1", frame=100, kind="skill", unit=None, pos="D2")],
+    )
+    geom = ViewportGeometry.from_16_9(1280, 720)
+    side_screen = geom.map_ratio_to_screen(0.35, 0.45)
+
+    sched, _store, _bus, _clk, _touch, inp, _prim = _make_wired_scheduler(
+        doc, frame=100, projector=proj, select_succeeds_at={side_screen}
+    )
+    results = sched.run(start_frame=100)
+    assert results["dev_1"].status == "ok"
+    assert SKILL_KEY in inp.keys_down
+
+
+# ---- 5. Frame Rollback (>120 frames) & Non-foreground Stop ----
+
+
+def test_frame_rollback_auto_stops_without_stealing_focus(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="sk_late", frame=500, kind="skill", unit="桃金娘", pos="D4")],
+    )
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+
+    focus_calls: list[int] = []
+    sched, store, bus, clk, touch, inp, _prim = _make_wired_scheduler(
+        doc,
+        frame=300,
+        projector=proj,
+        hwnd=9999,
+        is_foreground_fn=lambda _h: False,
+        focus_window_fn=lambda h: focus_calls.append(h) or True,
+    )
+
+    # Roll back frame by >120 right after run starts waiting
+    def _trigger_rollback() -> None:
+        time.sleep(0.03)
+        clk.set_state(frame=100, in_battle=True, running=True, store=store)
+
+    t = threading.Thread(target=_trigger_rollback, daemon=True)
+    t.start()
+    sched.run(start_frame=300)
+    t.join(timeout=2.0)
+
+    assert store.snapshot().phase == "已停止"
+    assert any(ev.kind == "rollback_stop" for ev in bus.recent(50))
+    assert focus_calls == []
+    assert SKILL_KEY not in inp.keys_down
+
+
+def test_out_of_battle_auto_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="sk_late", frame=500, kind="skill", unit="桃金娘", pos="D4")],
+    )
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    sched, store, bus, clk, _touch, _inp, _prim = _make_wired_scheduler(
+        doc, frame=100, projector=proj
+    )
+
+    def _leave_battle() -> None:
+        time.sleep(0.03)
+        clk.set_state(frame=100, in_battle=False, out_of_battle_s=3.2, running=False, store=store)
+
+    t = threading.Thread(target=_leave_battle, daemon=True)
+    t.start()
+    sched.run(start_frame=100)
+    t.join(timeout=2.0)
+
+    assert store.snapshot().phase == "已停止"
+    assert any(ev.kind == "auto_stop" for ev in bus.recent(50))
+
+
+# ---- 6. F6 Manual Pause + Hot Update Axis ----
+
+
+def test_f6_manual_pause_and_hot_update_axis(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    initial_doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_0", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="sk_1", frame=100, kind="skill", unit="桃金娘"),
+            AxisAction(id="sk_2", frame=120, kind="skill", unit="桃金娘"),
+        ],
+    )
+    sched, store, bus, clk, _touch, inp, _prim = _make_wired_scheduler(
+        initial_doc, frame=100, projector=proj
+    )
+
+    paused_entered = threading.Event()
+    done_first = threading.Event()
+
+    def _on_event(ev: Any) -> None:
+        if ev.kind == "action_done" and ev.data.get("action_id") == "sk_1":
+            sched.pause_manual()
+            done_first.set()
+        elif ev.kind == "manual_pause":
+            paused_entered.set()
+
+    bus.subscribe(_on_event)
+
+    out_results: dict[str, Any] = {}
+
+    def _run_bg() -> None:
+        out_results.update(sched.run(start_frame=100))
+
+    worker = threading.Thread(target=_run_bg, daemon=True)
+    worker.start()
+
+    assert done_first.wait(timeout=3.0)
+    assert paused_entered.wait(timeout=3.0)
+
+    # While paused on F6: hot-update axis to replace sk_2 with sk_hot at frame 100
+    updated_doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_0", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="sk_1", frame=100, kind="skill", unit="桃金娘"),
+            AxisAction(id="sk_hot", frame=100, kind="skill", unit="桃金娘"),
+        ],
+    )
+    pending_count = sched.hot_update_axis(updated_doc)
+    assert pending_count == 1
+
+    sched.resume_manual()
+    worker.join(timeout=3.0)
+    assert not worker.is_alive()
+
+    assert out_results["sk_1"].status == "ok"
+    assert out_results["sk_hot"].status == "ok"
+    assert "sk_2" not in out_results
+    assert inp.keys_down.count(SKILL_KEY) == 2
+
+
+# ---- 7. WaaRuntime Offline Workflow (No Game Window) ----
+
+
+def test_waa_runtime_offline_workflow_and_selftest(tmp_path: Any) -> None:
+    axes_dir = tmp_path / "axes"
+    rt = WaaRuntime(
+        axes_dir=str(axes_dir),
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    rt.start_background()
+    try:
+        state0 = rt.get_state_dict()
+        expected_state_keys = {
+            "phase",
+            "running",
+            "manual_paused",
+            "axis_path",
+            "axis",
+            "clock",
+            "hud",
+            "ocr",
+            "deployed",
+            "selected_unit",
+            "current_action_id",
+            "results",
+            "error",
+            "custom_bindings",
+            "game_window_found",
+            "resources",
+            "recording",
+            "recorded_count",
+        }
+        assert set(state0.keys()) == expected_state_keys
+        assert state0["game_window_found"] is False
+        assert state0["axis"] is None
+        assert rt.get_preview_jpeg() is None
+
+        # Create new axis offline
+        doc, _map_payload = rt.new_axis("测试轴", "1-7")
+        assert doc.meta.name == "测试轴"
+        assert doc.meta.stage_code == "1-7"
+
+        # Calibrate clock and mark current frame (F5)
+        rt.calibrate_clock(frame=123)
+        fdict = rt.get_frame_dict()
+        assert set(fdict.keys()) == {
+            "frame",
+            "uncertainty",
+            "time_text",
+            "cost_phase",
+            "in_battle",
+            "running",
+            "speed_m",
+            "bullet",
+            "source",
+        }
+        assert fdict["frame"] == 123
+        assert fdict["uncertainty"] == 0
+        assert fdict["time_text"] == "00:04:03"
+
+        marked_action, marked_frame = rt.mark_current_frame()
+        assert marked_frame == 123
+        assert marked_action.frame == 123
+        assert marked_action.kind == "noop"
+
+        # Update axis & save to JSON
+        doc.actions.append(
+            AxisAction(frame=240, kind="deploy", unit="桃金娘", pos="D4", dir="right")
+        )
+        updated_doc, _ = rt.update_current_axis(doc)
+        assert len(updated_doc.actions) == 2
+
+        saved_path = rt.save_current_axis("offline_test.json")
+        assert os.path.isfile(saved_path)
+
+        listed = rt.list_axes()
+        assert any(item["name"] == "offline_test.json" for item in listed)
+
+        # Reload saved file
+        reloaded, warnings, _ = rt.load_axis_file(saved_path)
+        assert warnings == []
+        assert len(reloaded.actions) == 2
+
+        # Import JSON text
+        raw_json = json.dumps(
+            {
+                "schema_version": 1,
+                "meta": {"name": "导入轴", "stage_code": "1-7"},
+                "settings": {"clock_mode": "hybrid", "lead_ms": {"1x": 120, "2x": 80}},
+                "actions": [
+                    {"id": "a_imp", "frame": 60, "kind": "skill", "unit": "桃金娘", "when": "cost >= 10"}
+                ],
+            }
+        )
+        imp_doc, _ = rt.import_json_text(raw_json)
+        assert imp_doc.meta.name == "导入轴"
+        assert imp_doc.settings.clock_mode == "hybrid"
+
+        # Export report xlsx
+        report_path = rt.export_report(str(tmp_path / "report.xlsx"))
+        assert os.path.isfile(report_path)
+
+        # Check state dict reflects updated axis
+        state1 = rt.get_state_dict()
+        assert state1["axis"]["meta"]["name"] == "导入轴"
+        assert state1["axis"]["settings"]["lead_ms"] == {"1x": 120, "2x": 80}
+
+        # Run selftest
+        st = rt.run_selftest()
+        assert isinstance(st["ok"], bool)
+        assert st["ok"] is True
+        check_names = {c["name"] for c in st["checks"]}
+        assert {
+            "python",
+            "opencv",
+            "numpy",
+            "fastapi",
+            "uvicorn",
+            "windows_capture",
+            "openpyxl",
+            "admin_privileges",
+            "winrt_ocr",
+            "out_writable",
+            "builtin_templates",
+            "game_resources",
+            "frame_window",
+        }.issubset(check_names)
+    finally:
+        rt.shutdown()
+
+
+def test_waa_runtime_preview_and_custom_card_binding(tmp_path: Any) -> None:
+    bus = CaptureBus(hwnd=0)
+    rt = WaaRuntime(
+        axes_dir=str(tmp_path / "axes"),
+        capture_bus=bus,
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    try:
+        assert rt.get_preview_jpeg() is None
+        frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        bus.feed_frame(frame, timespan_s=1.0)
+
+        jpeg = rt.get_preview_jpeg()
+        assert jpeg is not None
+        assert jpeg[:2] == b"\xff\xd8"  # Valid JPEG SOI header
+
+        bindings = rt.bind_card_crop("自定义干员", 100, 100, 80, 80)
+        assert bindings == ["自定义干员"]
+        assert rt.get_state_dict()["custom_bindings"] == ["自定义干员"]
+
+        bindings_after = rt.unbind_card("自定义干员")
+        assert bindings_after == []
+    finally:
+        rt.shutdown()
+
+
+def test_deploy_fail_cancels_pending_and_saves_debug_png(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.verifier.hybrid_sleep", lambda _s: None)
+
+    class _StubCardDetector:
+        def locate_operator(self, frame: np.ndarray, unit: str, scope_units: Any = None) -> tuple[float, float, float]:
+            return (0.80, 0.90, 0.95)
+
+        def operator_cards(self, frame: np.ndarray) -> list[dict[str, Any]]:
+            return [{"click": (1024.0, 648.0), "avatar": (980.0, 620.0, 60.0, 60.0), "scale": 1.0}]
+
+        def rightmost_card_info(self, frame: np.ndarray) -> dict[str, Any]:
+            return {"avatar_center": (1180.0, 648.0)}
+
+        @staticmethod
+        def to_frame_ratio(x: float, y: float, frame: np.ndarray) -> tuple[float, float]:
+            return (x / 1280.0, y / 720.0)
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="dep_fail", frame=100, kind="deploy", unit="桃金娘", pos="D4", dir="right")],
+    )
+    sched, store, _bus, clk, _touch, _inp, primitives = _make_wired_scheduler(
+        doc, frame=100, projector=proj
+    )
+    stub_det = _StubCardDetector()
+    primitives.card_detector = stub_det
+    verifier = ActionVerifier(card_detector=stub_det, debug_dir=str(tmp_path / "debug"))
+    sched.verifier = verifier
+    primitives.verifier = verifier
+
+    # Force enter_bullet_chain to succeed and verify cancel_pending_deploy gets invoked
+    def _mock_enter(*_args: Any, **_kwargs: Any) -> bool:
+        clk.set_state(bullet=True, running=False, store=store)
+        return True
+
+    primitives.enter_bullet_chain = _mock_enter  # type: ignore[method-assign]
+    cancel_calls = 0
+    orig_cancel = primitives.cancel_pending_deploy
+
+    def _spy_cancel() -> tuple[int, int]:
+        nonlocal cancel_calls
+        cancel_calls += 1
+        return orig_cancel()
+
+    primitives.cancel_pending_deploy = _spy_cancel  # type: ignore[method-assign]
+    # Shorten verification timeout for fast test
+    orig_wait = verifier.wait_target_card_consumed
+    verifier.wait_target_card_consumed = (  # type: ignore[method-assign]
+        lambda get_fn, unit, cards_before, **kw: orig_wait(
+            get_fn, unit, cards_before, misses=2, timeout_s=0.05, poll_interval_s=0.01, **kw
+        )
+    )
+
+    results = sched.run(start_frame=100)
+    assert results["dep_fail"].status == "failed"
+    assert cancel_calls == 1
+    debug_files = os.listdir(tmp_path / "debug")
+    assert any(f.startswith("deploy_fail_100_") and f.endswith(".png") for f in debug_files)
+
+
+def test_stay_alive_session_continues_after_axis_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_0", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="sk_first", frame=100, kind="skill", unit="桃金娘"),
+        ],
+    )
+    sched, store, bus, _clk, _touch, inp, prim = _make_wired_scheduler(
+        doc, frame=100, projector=proj
+    )
+
+    resume_calls = 0
+    orig_resume = prim.resume
+
+    def _spy_resume(*args: Any, **kwargs: Any) -> bool:
+        nonlocal resume_calls
+        resume_calls += 1
+        return orig_resume(*args, **kwargs)
+
+    prim.resume = _spy_resume  # type: ignore[method-assign]
+
+    finished_first = threading.Event()
+    done_second = threading.Event()
+
+    def _on_event(ev: Any) -> None:
+        if ev.kind == "run_finished":
+            finished_first.set()
+        elif ev.kind == "action_done" and ev.data.get("action_id") == "sk_cont":
+            done_second.set()
+
+    bus.subscribe(_on_event)
+
+    worker = threading.Thread(
+        target=lambda: sched.run(start_frame=100, stay_alive_on_complete=True),
+        daemon=True,
+    )
+    worker.start()
+
+    assert finished_first.wait(timeout=3.0)
+    assert store.snapshot().phase == "轴完成"
+    # end_pause=True locks stay-alive tail behind manual_pause so WebUI auto-save never jumps the gun
+    assert sched.manual_pause_event.is_set()
+    assert store.snapshot().manual_paused is True
+
+    # Append a new action via hot_update_axis while paused at axis end
+    new_doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_0", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="sk_first", frame=100, kind="skill", unit="桃金娘"),
+            AxisAction(id="sk_cont", frame=100, kind="skill", unit="桃金娘"),
+        ],
+    )
+    sched.hot_update_axis(new_doc)
+    # Must NOT execute half-edited action before user explicitly releases F6 / resumes
+    assert done_second.wait(timeout=0.15) is False
+    assert "sk_cont" not in store.snapshot().results
+
+    # Single F6 toggle releases manual pause and continues at current frame WITHOUT premature resume
+    assert sched.toggle_manual_pause() is False
+    assert done_second.wait(timeout=3.0)
+    assert resume_calls == 0
+
+    sched.request_stop()
+    worker.join(timeout=3.0)
+    assert not worker.is_alive()
+
+    res = store.snapshot().results
+    assert res["sk_first"].status == "ok"
+    assert res["sk_cont"].status == "ok"
+    assert inp.keys_down.count(SKILL_KEY) == 2
+
+
+# ---- 8. Deploy cards_before Preservation, Cooling/Cost Pre-check & Retreat OCR Guard ----
+
+
+def test_deploy_picked_in_hand_and_already_selected_preserve_cards_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.verifier.hybrid_sleep", lambda _s: None)
+
+    class _FiveCardDetector:
+        def locate_operator(
+            self, frame: np.ndarray, unit: str, scope_units: Any = None
+        ) -> tuple[float, float, float]:
+            return (15 / 16, 9 / 10, 0.96)
+
+        def operator_cards(self, frame: np.ndarray) -> list[dict[str, Any]]:
+            return [{"click": (100.0 + i * 100.0, 648.0)} for i in range(5)]
+
+        def rightmost_card_info(self, frame: np.ndarray) -> dict[str, Any]:
+            return {"avatar_center": (1200.0, 648.0)}
+
+        @staticmethod
+        def to_frame_ratio(x: float, y: float, frame: np.ndarray) -> tuple[float, float]:
+            return (x / 1280.0, y / 720.0)
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+
+    # Case A: picked_in_hand=True (entry_card_is_target set when entering bullet time)
+    doc_a = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="dep_hand", frame=100, kind="deploy", unit="芬", pos="D4", dir="right")],
+    )
+    sched_a, store_a, _bus_a, clk_a, _touch_a, _inp_a, prim_a = _make_wired_scheduler(
+        doc_a, frame=100, projector=proj
+    )
+    det = _FiveCardDetector()
+    prim_a.card_detector = det
+    verifier_a = ActionVerifier(card_detector=det)
+    sched_a.verifier = verifier_a
+    prim_a.verifier = verifier_a
+
+    def _enter_as_picked(*_args: Any, **_kwargs: Any) -> bool:
+        clk_a.set_state(bullet=True, running=False, store=store_a)
+        prim_a.entry_card_is_target = True
+        prim_a.bullet_entry_card_screen = prim_a.deploy_card_point(refresh=False)
+        return True
+
+    prim_a.enter_bullet_chain = _enter_as_picked  # type: ignore[method-assign]
+
+    seen_cards_before_a: list[int | None] = []
+
+    def _spy_wait_a(
+        _get_fn: Any, _unit: str, cards_before: int | None, **_kw: Any
+    ) -> bool:
+        seen_cards_before_a.append(cards_before)
+        return True
+
+    verifier_a.wait_target_card_consumed = _spy_wait_a  # type: ignore[method-assign]
+
+    res_a = sched_a.run(start_frame=100)
+    assert res_a["dep_hand"].status == "ok"
+    assert seen_cards_before_a == [5]
+
+    # Case B: already_selected=True (not picked_in_hand, card located right at entry screen pos)
+    doc_b = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="dep_sel", frame=100, kind="deploy", unit="芬", pos="D4", dir="right")],
+    )
+    sched_b, store_b, _bus_b, clk_b, _touch_b, _inp_b, prim_b = _make_wired_scheduler(
+        doc_b, frame=100, projector=proj
+    )
+    prim_b.card_detector = det
+    verifier_b = ActionVerifier(card_detector=det)
+    sched_b.verifier = verifier_b
+    prim_b.verifier = verifier_b
+
+    def _enter_already_selected(*_args: Any, **_kwargs: Any) -> bool:
+        clk_b.set_state(bullet=True, running=False, store=store_b)
+        prim_b.entry_card_is_target = False
+        prim_b.bullet_entry_card_screen = prim_b.deploy_card_point(refresh=False)
+        return True
+
+    prim_b.enter_bullet_chain = _enter_already_selected  # type: ignore[method-assign]
+
+    seen_cards_before_b: list[int | None] = []
+
+    def _spy_wait_b(
+        _get_fn: Any, _unit: str, cards_before: int | None, **_kw: Any
+    ) -> bool:
+        seen_cards_before_b.append(cards_before)
+        return True
+
+    verifier_b.wait_target_card_consumed = _spy_wait_b  # type: ignore[method-assign]
+
+    res_b = sched_b.run(start_frame=100)
+    assert res_b["dep_sel"].status == "ok"
+    assert seen_cards_before_b == [5]
+
+
+@pytest.mark.parametrize(
+    ("detail_payload", "expected_reason", "expected_msg"),
+    [
+        (
+            {"rx": 0.80, "ry": 0.90, "score": 0.95, "available": False, "cooling": True},
+            "cooling",
+            "目标干员再部署冷却中",
+        ),
+        (
+            {"rx": 0.80, "ry": 0.90, "score": 0.95, "available": False, "cooling": False},
+            "insufficient_cost",
+            "当前费用不足（灰卡）",
+        ),
+    ],
+)
+def test_deploy_skips_blind_drag_when_card_cooling_or_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    detail_payload: dict[str, Any],
+    expected_reason: str,
+    expected_msg: str,
+) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    class _DetailDetector:
+        def locate_operator_detail(
+            self, frame: np.ndarray, unit: str, *, scope_units: Any = None
+        ) -> dict[str, Any]:
+            return dict(detail_payload)
+
+        def locate_operator(
+            self, frame: np.ndarray, unit: str, *, scope_units: Any = None
+        ) -> tuple[float, float, float]:
+            return (0.80, 0.90, 0.95)
+
+        def operator_cards(self, frame: np.ndarray) -> list[dict[str, Any]]:
+            return [{"click": (1024.0, 648.0)}]
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="dep_wait", frame=100, kind="deploy", unit="桃金娘", pos="D4", dir="right")],
+    )
+    sched, _store, bus, _clk, _touch, _inp, prim = _make_wired_scheduler(
+        doc, frame=100, projector=proj
+    )
+    det = _DetailDetector()
+    prim.card_detector = det
+    verifier = ActionVerifier(card_detector=det)
+    sched.verifier = verifier
+    prim.verifier = verifier
+
+    drag_calls: list[Any] = []
+    prim.drag_card_to_tile = lambda *a, **kw: drag_calls.append((a, kw)) or "ok"  # type: ignore[method-assign]
+
+    results = sched.run(start_frame=100)
+    assert results["dep_wait"].status == "failed"
+    # Crucial: no blind drag attempted when card is cooling or gray (insufficient cost)
+    assert drag_calls == []
+    retry_events = [ev for ev in bus.recent(50) if ev.kind == "action_retry"]
+    assert retry_events
+    assert retry_events[-1].data["reason"] == expected_reason
+    assert expected_msg in retry_events[-1].data["message"]
+
+
+def test_retreat_without_when_blocked_by_left_ocr_wrong_operator_and_tolerates_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+
+    # 1. Wrong neighbor operator selected on no-when retreat -> blocked, no Q pressed, panel deselected
+    doc_wrong = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_1", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="ret_wrong", frame=100, kind="retreat", unit="桃金娘"),
+        ],
+    )
+    ocr_wrong = FakeOcrService(left_snap=OcrSnapshot(seq=2, name="伊内丝"))
+    sched_w, store_w, bus_w, _clk_w, _touch_w, inp_w, prim_w = _make_wired_scheduler(
+        doc_wrong, frame=100, ocr_service=ocr_wrong, projector=proj
+    )
+    deselect_count = 0
+    orig_deselect = prim_w.deselect_unit
+
+    def _spy_deselect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal deselect_count
+        deselect_count += 1
+        return orig_deselect(*args, **kwargs)
+
+    prim_w.deselect_unit = _spy_deselect  # type: ignore[method-assign]
+
+    res_w = sched_w.run(start_frame=100)
+    assert "left" in ocr_wrong.calls
+    assert RETREAT_KEY not in inp_w.keys_down
+    assert deselect_count >= 1
+    assert res_w["ret_wrong"].status == "failed"
+    assert any(u.unit == "桃金娘" for u in store_w.deployed())
+    assert any(ev.kind == "retreat_guard_blocked" for ev in bus_w.recent(50))
+
+    # 2. Partial OCR truncation ("耀骑士" for "耀骑士临光") -> tolerated, Q IS pressed
+    doc_trunc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_2", frame=10, kind="deploy", unit="耀骑士临光", pos="D4", dir="right"),
+            AxisAction(id="ret_trunc", frame=100, kind="retreat", unit="耀骑士临光"),
+        ],
+    )
+    ocr_trunc = FakeOcrService(left_snap=OcrSnapshot(seq=3, name="耀骑士"))
+    sched_t, store_t, _bus_t, _clk_t, _touch_t, inp_t, _prim_t = _make_wired_scheduler(
+        doc_trunc, frame=100, ocr_service=ocr_trunc, projector=proj
+    )
+    res_t = sched_t.run(start_frame=100)
+    assert "left" in ocr_trunc.calls
+    assert RETREAT_KEY in inp_t.keys_down
+    assert res_t["ret_trunc"].status == "ok"
+    assert not any(u.unit == "耀骑士临光" for u in store_t.deployed())
+
+    # 3. Empty OCR name -> tolerated (never false-blocks retreat)
+    doc_empty = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_3", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="ret_empty", frame=100, kind="retreat", unit="桃金娘"),
+        ],
+    )
+    ocr_empty = FakeOcrService(left_snap=OcrSnapshot(seq=4, name=None))
+    sched_e, _store_e, _bus_e, _clk_e, _touch_e, inp_e, _prim_e = _make_wired_scheduler(
+        doc_empty, frame=100, ocr_service=ocr_empty, projector=proj
+    )
+    res_e = sched_e.run(start_frame=100)
+    assert "left" in ocr_empty.calls
+    assert RETREAT_KEY in inp_e.keys_down
+    assert res_e["ret_empty"].status == "ok"
+
+    # 4. Token unit ("token_...") -> skips OCR guard and presses Q directly
+    doc_tok = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_4", frame=10, kind="deploy", unit="token_10018_gnosis_eye", pos="D4", dir="right"),
+            AxisAction(id="ret_tok", frame=100, kind="retreat", unit="token_10018_gnosis_eye"),
+        ],
+    )
+    ocr_tok = FakeOcrService(left_snap=OcrSnapshot(seq=5, name="伊内丝"))
+    sched_k, _store_k, _bus_k, _clk_k, _touch_k, inp_k, _prim_k = _make_wired_scheduler(
+        doc_tok, frame=100, ocr_service=ocr_tok, projector=proj
+    )
+    res_k = sched_k.run(start_frame=100)
+    assert ocr_tok.calls == []
+    assert RETREAT_KEY in inp_k.keys_down
+    assert res_k["ret_tok"].status == "ok"
+
+
+# ---- 9. Handoff Alignment: Pause F6 Single-Press, Strict Deploy, Squad Entry, EntryPause & Logs ----
+
+
+def test_pause_action_single_f6_toggle_resumes_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[
+            AxisAction(id="dep_0", frame=10, kind="deploy", unit="桃金娘", pos="D4", dir="right"),
+            AxisAction(id="p_1", frame=100, kind="pause"),
+            AxisAction(id="sk_after", frame=100, kind="skill", unit="桃金娘"),
+        ],
+    )
+    sched, store, bus, clk, _touch, inp, prim = _make_wired_scheduler(
+        doc, frame=100, projector=proj
+    )
+
+    resume_calls = 0
+
+    def _mock_resume(*_args: Any, **_kwargs: Any) -> bool:
+        nonlocal resume_calls
+        resume_calls += 1
+        clk.set_state(running=True, store=store)
+        return True
+
+    def _mock_pause(*_args: Any, **_kwargs: Any) -> bool:
+        clk.set_state(running=False, store=store)
+        return True
+
+    prim.resume = _mock_resume  # type: ignore[method-assign]
+    prim.pause = _mock_pause  # type: ignore[method-assign]
+
+    waiting_ev = threading.Event()
+    bus.subscribe(lambda ev: waiting_ev.set() if ev.kind == "pause_action_waiting" else None)
+
+    out: dict[str, Any] = {}
+    worker = threading.Thread(target=lambda: out.update(sched.run(start_frame=100)), daemon=True)
+    worker.start()
+
+    assert waiting_ev.wait(timeout=3.0)
+    assert sched._manual_resume_wait is True
+
+    # ONE F6 toggle must resume directly without trapping user in manual_hold
+    toggled_state = sched.toggle_manual_pause()
+    assert toggled_state is False
+    assert not sched.manual_pause_event.is_set()
+
+    worker.join(timeout=3.0)
+    assert not worker.is_alive()
+    assert resume_calls == 1
+    assert out["p_1"].status == "ok"
+    assert out["sk_after"].status == "ok"
+    assert SKILL_KEY in inp.keys_down
+
+
+def test_select_battlefield_view_always_tries_direct_first_and_primitives_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    assert CARD_CLICK_WAIT == pytest.approx(0.4)
+    assert DRAG_MIDDLE_WAIT == pytest.approx(0.4)
+
+    doc = AxisDocument(settings=AxisSettings(end_pause=True), actions=[])
+    sched, store, _bus, clk, _touch, _inp, prim = _make_wired_scheduler(doc, frame=50)
+
+    seen_modes: list[str | None] = []
+
+    def _spy_select(target_screen: tuple[int, int], *, pause_mode: str | None = None) -> None:
+        seen_modes.append(pause_mode)
+        if pause_mode == "hold":
+            clk.set_state(bullet=True, running=False, store=store)
+
+    prim.select_while_paused = _spy_select  # type: ignore[method-assign]
+    # cur=50 is far below target_frame-1 (99): "direct" MUST still be attempted first
+    ok = sched._select_battlefield_view((0.5, 0.5), target_frame=100)
+    assert ok is True
+    assert seen_modes[0] == "direct"
+    assert "hold" in seen_modes
+
+    # Verify tap_space default hold_s=0.008 and send_action_key default retries=4
+    sleep_args: list[float] = []
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda s: sleep_args.append(float(s)))
+    prim.tap_space()
+    assert sleep_args and sleep_args[0] == pytest.approx(0.008)
+    assert VK_SPACE in _inp.keys_down
+
+    # send_action_key default retries=4 when bullet stays True
+    clk.set_state(bullet=True, running=False, store=store)
+    inp_retry = FakeInputWin32()  # Does not clear bullet
+    prim.input_win32 = inp_retry
+    assert prim.send_action_key(SKILL_KEY, label="E") is False
+    assert inp_retry.keys_down.count(SKILL_KEY) == 4
+
+
+def test_deploy_strict_frame_guard_aborts_before_drag_if_frame_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="dep_late", frame=100, kind="deploy", unit="桃金娘", pos="D4", dir="right")],
+    )
+    sched, store, _bus, clk, _touch, _inp, prim = _make_wired_scheduler(
+        doc, frame=100, projector=proj
+    )
+
+    class _AdvancingDetector:
+        def locate_operator(
+            self, frame: np.ndarray, unit: str, *, scope_units: Any = None
+        ) -> tuple[float, float, float]:
+            # Simulate frame drifting past target while card lookup/click took time
+            clk.set_state(frame=101, bullet=True, running=False, store=store)
+            return (0.80, 0.90, 0.95)
+
+        def operator_cards(self, frame: np.ndarray) -> list[dict[str, Any]]:
+            return [{"click": (1024.0, 648.0)}]
+
+    det = _AdvancingDetector()
+    prim.card_detector = det
+    prim.verifier = ActionVerifier(card_detector=det)
+    sched.verifier = prim.verifier
+
+    def _mock_enter(*_args: Any, **_kwargs: Any) -> bool:
+        clk.set_state(bullet=True, running=False, store=store)
+        return True
+
+    prim.enter_bullet_chain = _mock_enter  # type: ignore[method-assign]
+
+    drag_calls: list[Any] = []
+    prim.drag_card_to_tile = lambda *a, **kw: drag_calls.append(a) or "ok"  # type: ignore[method-assign]
+
+    exit_calls = 0
+    orig_exit = prim.exit_bullet_chain
+
+    def _spy_exit() -> bool:
+        nonlocal exit_calls
+        exit_calls += 1
+        return orig_exit()
+
+    prim.exit_bullet_chain = _spy_exit  # type: ignore[method-assign]
+
+    results = sched.run(start_frame=100)
+    assert results["dep_late"].status == "failed"
+    assert drag_calls == []
+    assert exit_calls >= 1
+
+
+def test_enter_battle_from_squad_aborts_on_main_menu_focus_fail_and_timeout(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("waa.engine.runtime.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.runtime.app_root", lambda: str(tmp_path))
+
+    class _StubStageDetector:
+        def __init__(self, btn_sequence: list[tuple[float, float] | None]) -> None:
+            self._seq = list(btn_sequence)
+            self.is_start_called = 0
+            self.find_calls: list[bool] = []
+
+        def is_start_screen(self, frame_bgr: np.ndarray) -> bool:
+            self.is_start_called += 1
+            return False  # Always False: OCR fallback in find_start_button must STILL run!
+
+        def find_start_button(
+            self,
+            frame_bgr: np.ndarray,
+            ocr_service: Any = None,
+            *,
+            use_ocr_fallback: bool = True,
+        ) -> tuple[float, float] | None:
+            self.find_calls.append(bool(use_ocr_fallback))
+            if not self._seq:
+                return None
+            return self._seq.pop(0) if len(self._seq) > 1 else self._seq[0]
+
+    def _build_rt(stage_det: Any) -> tuple[WaaRuntime, AxisScheduler, ActionPrimitives, FakeInputWin32]:
+        bus = CaptureBus(hwnd=0)
+        frame = np.full((720, 1280, 3), 64, dtype=np.uint8)
+        bus.feed_frame(frame, timespan_s=1.0)
+        touch = FakeTouch()
+        rt = WaaRuntime(
+            axes_dir=str(tmp_path / "axes"),
+            capture_bus=bus,
+            touch=touch,
+            stage_detector=stage_det,
+            enable_hotkeys=False,
+            auto_discover_window=False,
+            auto_update_resources=False,
+        )
+        doc = AxisDocument(actions=[])
+        inp = FakeInputWin32()
+        prim = ActionPrimitives(
+            touch=touch,
+            input_win32=inp,
+            frame_provider=bus,
+            state_store=rt.state_store,
+            geometry=ViewportGeometry.from_16_9(1280, 720),
+        )
+        sched = AxisScheduler(
+            doc=doc,
+            state_store=rt.state_store,
+            event_bus=rt.event_bus,
+            clock=rt.clock_pump.clock,
+            primitives=prim,
+            verifier=ActionVerifier(),
+        )
+        return rt, sched, prim, inp
+
+    # Case 1: Main menu (not in battle, find_start_button returns None) -> abort with 0 clicks
+    det_menu = _StubStageDetector([None])
+    rt1, sched1, prim1, inp1 = _build_rt(det_menu)
+    try:
+        assert rt1._enter_battle_from_squad(sched1, prim1) is False
+        assert inp1.mouse_clicks == []
+        assert det_menu.find_calls == [True]
+        assert det_menu.is_start_called == 0
+        assert rt1.state_store.snapshot().phase == "进图失败"
+        assert "开始行动" in rt1.state_store.snapshot().error
+    finally:
+        rt1.shutdown()
+
+    # Case 2: Window cannot be focused -> abort before clicking
+    det_focus = _StubStageDetector([(0.85, 0.80)])
+    rt2, sched2, prim2, inp2 = _build_rt(det_focus)
+    try:
+        rt2.clock_pump._hwnd = 12345
+        monkeypatch.setattr("waa.engine.runtime.is_foreground", lambda _h: False)
+        monkeypatch.setattr("waa.engine.runtime.focus_window", lambda _h: False)
+        assert rt2._enter_battle_from_squad(sched2, prim2) is False
+        assert inp2.mouse_clicks == []
+        assert "前台" in rt2.state_store.snapshot().error
+    finally:
+        rt2.shutdown()
+
+    # Case 3: OCR finds button even though is_start_screen=False; retries max 3 times then saves axis_no_hud.png
+    det_timeout = _StubStageDetector([(0.86, 0.78)])
+    rt3, sched3, prim3, inp3 = _build_rt(det_timeout)
+    try:
+        assert (
+            rt3._enter_battle_from_squad(
+                sched3, prim3, max_clicks=3, timeout_s=0.12, click_wait_s=0.01
+            )
+            is False
+        )
+        assert len(inp3.mouse_clicks) == 3
+        shot = tmp_path / "out" / "debug" / "axis_no_hud.png"
+        assert shot.is_file()
+        assert "超时" in rt3.state_store.snapshot().error
+        # Shared CaptureBus frame remains read-only
+        pkt = rt3.clock_pump.latest_packet()
+        assert pkt is not None and pkt.bgr.flags.writeable is False
+    finally:
+        rt3.shutdown()
+
+
+def test_observe_mode_f5_pause_on_mark_taps_pause(tmp_path: Any) -> None:
+    bus = CaptureBus(hwnd=0)
+    bus.feed_frame(np.zeros((720, 1280, 3), dtype=np.uint8), timespan_s=1.0)
+    touch = FakeTouch()
+    rt = WaaRuntime(
+        axes_dir=str(tmp_path / "axes"),
+        capture_bus=bus,
+        touch=touch,
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    try:
+        doc, _ = rt.new_axis("观测打轴", "1-7")
+        assert doc.settings.pause_on_mark is True
+
+        hud = HudSnapshot(
+            pkt_seq=2, sample_ts=1.0, running=True, pause_drawn=True, speed_m=1.0, bullet=False, speed_drawn=True
+        )
+        clk = ClockSnapshot(
+            pkt_seq=2, sample_ts=1.0, frame=88, in_battle=True, armed=True, running=True
+        )
+        rt.state_store.update_tick(hud, clk)
+
+        _act, frame = rt.mark_current_frame()
+        assert frame == 88
+        assert len(touch.events) == 1
+        assert touch.events[0][0] == "tap"
+
+        # When pause_on_mark=False, F5 does not tap pause
+        doc.settings.pause_on_mark = False
+        rt.update_current_axis(doc)
+        touch.events.clear()
+        rt.mark_current_frame()
+        assert touch.events == []
+    finally:
+        rt.shutdown()
+
+
+def test_clock_pump_entry_pause_async_and_precision_timer_and_uncertainty() -> None:
+    store = BattleStateStore()
+    ebus = EventBus()
+
+    class _StubHud:
+        def __init__(self) -> None:
+            self.running_val: bool | None = None
+
+        def detect_tick(self, tick: RoiTick, *, start_screen: bool = False) -> HudSnapshot:
+            return HudSnapshot(
+                pkt_seq=tick.seq,
+                sample_ts=tick.timespan_s,
+                running=self.running_val,
+                pause_drawn=self.running_val is not None,
+                speed_m=1.0,
+                bullet=False,
+                speed_drawn=self.running_val is not None,
+                start_screen=start_screen,
+            )
+
+    class _StubStage:
+        def is_start_screen(self, _bgr: Any) -> bool:
+            return False
+
+    class _StubOcr:
+        def submit(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def latest(self) -> OcrSnapshot:
+            return OcrSnapshot(seq=0)
+
+    hud_stub = _StubHud()
+    pump = ClockPump(
+        state_store=store,
+        event_bus=ebus,
+        hud_detector=hud_stub,  # type: ignore[arg-type]
+        stage_detector=_StubStage(),  # type: ignore[arg-type]
+        ocr_service=_StubOcr(),  # type: ignore[arg-type]
+        auto_discover_window=False,
+    )
+    geom = ViewportGeometry.from_16_9(1920, 1080)
+
+    # Verify uncertainty appears in get_frame_dict
+    store.update_tick(
+        HudSnapshot(1, 1.0, True, True, 1.0, False, True),
+        ClockSnapshot(1, 1.0, frame=240, uncertainty=3, in_battle=True, running=True),
+    )
+    fd = pump.get_frame_dict()
+    assert fd["frame"] == 240
+    assert fd["uncertainty"] == 3
+    assert fd["time_text"] == "00:08:00"
+
+    # Reset store out-of-battle and configure predict EntryPause with short delay (0.04s)
+    store.update_tick(
+        HudSnapshot(2, 1.1, None, False, 1.0, False, False),
+        ClockSnapshot(2, 1.1, frame=0, in_battle=False, running=None),
+    )
+    pause_threads: list[int] = []
+    fired_ev = threading.Event()
+
+    def _on_pause() -> None:
+        pause_threads.append(threading.get_ident())
+        fired_ev.set()
+
+    pump_thread_id = threading.get_ident()
+    pump.set_entry_pause(
+        EntryPauseConfig(enabled=True, trigger="predict", delay_s=0.04, fallback_cap=False),
+        on_pause=_on_pause,
+    )
+    t0 = time.perf_counter()
+    hud_stub.running_val = None
+    pump._process_tick(RoiTick(3, t0, t0, geom, None, None, None, None, speed_white=False))
+    hud_stub.running_val = True
+    pump._process_tick(RoiTick(4, t0 + 0.005, t0 + 0.005, geom, None, None, None, None, speed_white=True))
+    pump._process_tick(RoiTick(5, t0 + 0.010, t0 + 0.010, geom, None, None, None, None, speed_white=True))
+    assert pump.last_speed_white is True
+
+    # Precision timer fires off the pump thread within ~0.2s without waiting for another tick
+    assert fired_ev.wait(timeout=1.0)
+    assert len(pause_threads) == 1
+    assert pause_threads[0] != pump_thread_id
+    assert pump.entry_pause is not None and pump.entry_pause.pressed is True
+
+    # A subsequent tick past deadline must NOT double-fire
+    t_late = time.perf_counter() + 0.2
+    pump._process_tick(RoiTick(6, t_late, t_late, geom, None, None, None, None, speed_white=True))
+    assert len(pause_threads) == 1
+    pump.stop()
+
+
+def test_run_worker_waits_for_entry_pause_and_writes_session_log(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("waa.logging_setup.app_root", lambda: str(tmp_path))
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    bus = CaptureBus(hwnd=0)
+    bus.feed_frame(np.zeros((720, 1280, 3), dtype=np.uint8), timespan_s=1.0)
+    touch = FakeTouch()
+    rt = WaaRuntime(
+        axes_dir=str(tmp_path / "axes"),
+        capture_bus=bus,
+        touch=touch,
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    try:
+        doc = AxisDocument(
+            settings=AxisSettings(
+                default_2x=True,
+                start_pause=True,
+                entry_pause=EntryPauseConfig(enabled=True, trigger="cap", fallback_cap=True),
+            ),
+            actions=[],
+        )
+        rt.update_current_axis(doc)
+        rt.state_store.update_tick(
+            HudSnapshot(1, 1.0, False, True, 2.0, False, True),
+            ClockSnapshot(1, 1.0, frame=0, in_battle=True, armed=True, running=False, speed_m=2.0),
+        )
+
+        # Install an EntryPause that becomes DONE asynchronously after 60ms
+        ep = EntryPause(trigger="cap", on_pause=lambda: None, settle_s=0.05)
+        rt.clock_pump.set_entry_pause(ep)
+        order: list[str] = []
+
+        def _finish_ep() -> None:
+            time.sleep(0.06)
+            order.append("ep_done")
+            ep.state = "DONE"
+
+        ep_thread = threading.Thread(target=_finish_ep, daemon=True)
+        ep_thread.start()
+
+        inp = FakeInputWin32()
+        prim = ActionPrimitives(
+            touch=touch,
+            input_win32=inp,
+            frame_provider=bus,
+            state_store=rt.state_store,
+            geometry=ViewportGeometry.from_16_9(1280, 720),
+        )
+        orig_ensure = prim.ensure_speed
+
+        def _spy_ensure(target: int = 2, **kw: Any) -> bool:
+            order.append("ensure_speed")
+            return orig_ensure(target, **kw)
+
+        prim.ensure_speed = _spy_ensure  # type: ignore[method-assign]
+
+        sched = AxisScheduler(
+            doc=doc,
+            state_store=rt.state_store,
+            event_bus=rt.event_bus,
+            clock=rt.clock_pump.clock,
+            primitives=prim,
+            verifier=ActionVerifier(),
+        )
+
+        def _spy_run(**kw: Any) -> dict[str, Any]:
+            order.append(f"sched_run:paused={sched.manual_pause_event.is_set()}")
+            return {}
+
+        sched.run = _spy_run  # type: ignore[method-assign]
+
+        from waa.io import RunRecorder
+
+        rec = RunRecorder(run_dir=str(tmp_path / "rec"))
+        rt._run_worker(sched, prim, doc, None, rec, lambda: None)
+        ep_thread.join(timeout=2.0)
+
+        # EntryPause MUST complete before ensure_speed(2) and scheduler.run()
+        assert order == ["ep_done", "ensure_speed", "sched_run:paused=True"]
+
+        # Dedicated per-run log file created with version, axis, and phase header/footer
+        log_dir = tmp_path / "out" / "logs"
+        logs = list(log_dir.glob("run_*.log"))
+        assert len(logs) == 1
+        text = logs[0].read_text(encoding="utf-8")
+        assert "WAA run start" in text
+        assert "version=" in text
+        assert "WAA run end" in text
+        assert "phase=" in text
+    finally:
+        rt.shutdown()
+
+
+

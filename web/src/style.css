@@ -1,0 +1,261 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #eef3f1;
+  --card: #ffffff;
+  --ink: #33424a;
+  --muted: #8ba09b;
+  --line: #e2eae7;
+  --accent: #4fb3a0;
+  --accent-deep: #2e8f7e;
+  --accent-soft: #e3f4f0;
+  --amber: #d9a441;
+  --amber-soft: #faf0db;
+  --blue: #6b93b8;
+  --blue-soft: #e8f0f7;
+  --red: #c96f6f;
+  --red-soft: #f9e9e9;
+  --shadow: 0 2px 10px rgba(51, 66, 74, 0.06);
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    background-color: var(--bg);
+    color: var(--ink);
+    font-family: 'Microsoft YaHei', 'PingFang SC', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #d3dfdb transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #d3dfdb;
+    border-radius: 3px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: #b8cac4;
+  }
+
+  /* Hide native browser spin buttons on number inputs */
+  input[type='number']::-webkit-inner-spin-button,
+  input[type='number']::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type='number'] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+}
+
+@layer components {
+  .paper-card {
+    background: var(--card);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+  }
+
+  .paper-input {
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background: #fbfdfd;
+    border: 1.5px solid var(--line);
+    border-radius: 9px;
+    padding: 7px 11px;
+    outline: none;
+    transition: border-color 0.15s, background-color 0.15s;
+  }
+
+  .paper-input::placeholder {
+    color: #aabbb6;
+  }
+
+  .paper-input:focus {
+    border-color: var(--accent);
+    background: #ffffff;
+  }
+
+  .paper-select {
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background-color: #fbfdfd;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238ba09b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 13px 13px;
+    border: 1.5px solid var(--line);
+    border-radius: 9px;
+    padding: 7px 30px 7px 11px;
+    outline: none;
+    appearance: none;
+    -webkit-appearance: none;
+    cursor: pointer;
+    transition: border-color 0.15s, background-color 0.15s;
+  }
+
+  .paper-select:hover {
+    border-color: #c8dad4;
+  }
+
+  .paper-select:focus {
+    border-color: var(--accent);
+    background-color: #ffffff;
+  }
+
+  /* Minimalist Buttons (jizhouben aesthetic, no heavy borders) */
+  .btn-base {
+    @apply inline-flex items-center justify-center gap-1.5 font-medium transition-colors cursor-pointer select-none disabled:opacity-45 disabled:cursor-not-allowed;
+    border: none;
+    border-radius: 9px;
+    font-size: 13.5px;
+    padding: 8px 16px;
+  }
+
+  .btn-main {
+    @apply btn-base;
+    background: var(--accent);
+    color: #ffffff;
+  }
+  .btn-main:hover:not(:disabled) {
+    background: var(--accent-deep);
+  }
+
+  .btn-soft {
+    @apply btn-base;
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+  }
+  .btn-soft:hover:not(:disabled) {
+    background: #d3ede7;
+  }
+
+  .btn-amber {
+    @apply btn-base;
+    background: var(--amber-soft);
+    color: #b58325;
+  }
+  .btn-amber:hover:not(:disabled) {
+    background: #f5e4be;
+  }
+
+  .btn-blue {
+    @apply btn-base;
+    background: var(--blue-soft);
+    color: #537a9e;
+  }
+  .btn-blue:hover:not(:disabled) {
+    background: #dbe8f3;
+  }
+
+  .btn-danger {
+    @apply btn-base;
+    background: var(--red-soft);
+    color: var(--red);
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: #f3dcdc;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1 font-medium transition-colors cursor-pointer select-none disabled:opacity-40 disabled:cursor-not-allowed;
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-size: 13px;
+    padding: 4px 8px;
+    border-radius: 7px;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    color: var(--ink);
+    background: #f1f6f4;
+  }
+
+  /* Borderless table cell editor: plain text at rest, gentle highlight on hover/focus */
+  .cell-input {
+    width: 100%;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 6px;
+    font-size: 13px;
+    color: var(--ink);
+    outline: none;
+    transition: background-color 0.14s, border-color 0.14s;
+  }
+  .cell-input::placeholder {
+    color: #c2d0cc;
+  }
+  .cell-input:hover {
+    background: #f3f7f6;
+  }
+  .cell-input:focus {
+    background: #ffffff;
+    border-color: var(--accent);
+  }
+
+  /* jizhouben-style sliding toggle switch */
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 38px;
+    height: 22px;
+    flex: none;
+  }
+  .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .switch .slider {
+    position: absolute;
+    cursor: pointer;
+    inset: 0;
+    background: #d1dbd7;
+    transition: 0.22s;
+    border-radius: 22px;
+  }
+  .switch .slider::before {
+    position: absolute;
+    content: '';
+    height: 16px;
+    width: 16px;
+    left: 3px;
+    bottom: 3px;
+    background: #ffffff;
+    transition: 0.22s;
+    border-radius: 50%;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  }
+  .switch input:checked + .slider {
+    background: var(--accent);
+  }
+  .switch input:checked + .slider::before {
+    transform: translateX(16px);
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}

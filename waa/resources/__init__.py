@@ -1,0 +1,43 @@
+"""Local game resource management (maps, avatars, gamedata, git bootstrap/sync)."""
+
+from .manager import (
+    AVATAR_ROOT,
+    GAME_RESOURCE_ROOT,
+    GAMEDATA_ROOT,
+    GIT_REMOTE,
+    GIT_REPO_PATH,
+    LEVELS_PATH,
+    MIRROR_PRESETS,
+    OPERATOR_MAPPING_PATH,
+    RESOURCE_LOCK,
+    UPDATE_STATE_PATH,
+    ResourceManager,
+    atomic_write_bytes,
+    atomic_write_json,
+    build_operator_mapping,
+    clean_name,
+    compute_avatar_fingerprint,
+    load_operator_mapping,
+    parse_git_progress_line,
+)
+
+__all__ = [
+    "AVATAR_ROOT",
+    "GAME_RESOURCE_ROOT",
+    "GAMEDATA_ROOT",
+    "GIT_REMOTE",
+    "GIT_REPO_PATH",
+    "LEVELS_PATH",
+    "MIRROR_PRESETS",
+    "OPERATOR_MAPPING_PATH",
+    "RESOURCE_LOCK",
+    "UPDATE_STATE_PATH",
+    "ResourceManager",
+    "atomic_write_bytes",
+    "atomic_write_json",
+    "build_operator_mapping",
+    "clean_name",
+    "compute_avatar_fingerprint",
+    "load_operator_mapping",
+    "parse_git_progress_line",
+]
