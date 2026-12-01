@@ -22,6 +22,7 @@ axes/*.xlsx
 axes/~$*
 
 # Local internal notes & third-party references
+AGENTS.md
 HANDOFF.md
 TEST_CHECKLIST.md
 WAA_PROGRESS.md
