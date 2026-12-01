@@ -73,6 +73,41 @@ def speed_peak(frame: np.ndarray) -> int:
     return int(roi.max()) if roi.size else 0
 
 
+def screen_sample(frame: np.ndarray) -> np.ndarray:
+    """整屏每 8 像素取一个点的灰度图（float32），算整屏亮度/帧间差用。"""
+    small = np.ascontiguousarray(frame[::8, ::8])
+    return gray_of(small).astype(np.float32)
+
+
+def screen_stats(small: np.ndarray,
+                 prev: np.ndarray | None) -> tuple[float, float]:
+    """(整屏平均亮度, 与上一帧的平均绝对差)。只做诊断记录，不参与判定。
+
+    平均亮度看"标题卡切到地图"的单帧跳升；帧间差不受地图明暗影响——
+    就算地图和标题卡一样亮，画面内容一换差值也会很大。
+    """
+    mean = float(small.mean())
+    if prev is None or prev.shape != small.shape:
+        return mean, 0.0
+    return mean, float(np.abs(small - prev).mean())
+
+
+def frame_clock(ts: float, now: float, t0: float) -> float:
+    """这一帧的呈现时刻，换成"本局开始后多少秒"。
+
+    WGC 帧时间戳（frame.timespan）和 time.perf_counter() 是同一个时钟
+    （都是 QPC；2026-11-30 实测 perf - ts 在 -4~30ms，正好是抓屏延迟），
+    所以直接 ts - t0 就是画面真实呈现的时刻，定时器目标 t0 + A + delay
+    才准。以前用"第一帧对齐"换算，会把第一帧的抓屏延迟（几十毫秒、每次
+    不同）当成固定偏移加到所有帧上，定时器因此偏晚、被主循环抢先按。
+    时间戳缺失或和 perf_counter 差超过 1s（不是同一个时钟）时，退回用
+    "拿到这一帧的时刻"。
+    """
+    if ts > 0 and abs(now - ts) < 1.0:
+        return ts - t0
+    return now - t0
+
+
 def is_game_start(prev_peak: int | None, peak: int) -> bool:
     """倍速键是否在这一帧从暗跳成纯白（= 开局帧 S）。"""
     return (prev_peak is not None and prev_peak < SPEED_DARK_MAX
@@ -164,6 +199,7 @@ class EntryPause:
         self._pressed = False
         self._sp_prev: int | None = None   # 上一帧倍速键最亮像素
         self._t_start: float | None = None  # 开局帧 S 的时刻
+        self._t_keydown: float | None = None  # 真正发出 key_down 的时刻
         self.trigger = trigger
         self.delay = float(delay)
         self.simulate = simulate
@@ -174,6 +210,7 @@ class EntryPause:
         self._run = 0
         self._gap = 99                   # 距上一次 RUNNING 隔了几帧
         self._trace: deque = deque(maxlen=200)
+        self._prev_small: np.ndarray | None = None   # 上一帧整屏采样（诊断用）
         self._t_first_run = None          # 第一次看到 RUNNING 的时刻
         self._t_icon: float | None = None
         self._t_press: float | None = None
@@ -226,7 +263,20 @@ class EntryPause:
             ratio = white_ratio(frame)
         except Exception:
             ratio = 0.0
-        self._trace.append((t, st, src, score, ratio))
+        # 诊断：整屏亮度和帧间差，评估"画面跳亮"能不能替代认暂停键来定 A
+        try:
+            small = screen_sample(frame)
+            mean, diff = screen_stats(small, self._prev_small)
+            self._prev_small = small
+        except Exception:
+            mean, diff = 0.0, 0.0
+        self._trace.append((t, st, src, score, ratio, mean, diff))
+
+        if (self.trigger == "predict" and self._t_start is None
+                and self.state in ("WAIT", "REPORT")):
+            # predict 不靠 S 按键，但按前按后都继续盯倍速键，把 S 记下来：
+            # 每局就能直接算出"按键比开局帧早/晚多少"。只记录，不影响按键。
+            self._watch_start(frame, t)
 
         if self.state == "IDLE":
             # 只认 UNKNOWN -> RUNNING：进图时暂停键是从"不存在"画出来的；
@@ -249,13 +299,14 @@ class EntryPause:
                 if self._run >= 2:
                     # A 记"第一次看到"的时刻，不是确认的那一帧（否则白晚 1 帧）
                     self._t_icon = self._t_first_run or t
+                    # 确认 A 的这一帧就开始记倍速键亮度，下一帧才能判跳变
+                    # （speed 用它按键，predict 只用它记录 S）
+                    self._sp_prev = speed_peak(frame)
+                    self._t_start = None
                     if self.trigger == "predict":
                         self.state, kind = "WAIT", ("预测 %g s 后按" % self.delay)
                     else:
                         self.state, kind = "SPEED", "等开局帧（倍速键跳亮）"
-                        # 确认 A 的这一帧就开始记倍速键亮度，下一帧才能判跳变
-                        self._sp_prev = speed_peak(frame)
-                        self._t_start = None
                     print(f"[quick] 暂停键出现 A={self._t_icon:.3f}s，{kind}")
                     self._dump_trace()
             else:
@@ -278,9 +329,9 @@ class EntryPause:
         if self.state == "WAIT":
             # 严格按 delay：A 之后固定这么久按，不看费用条。A 晚了就一起晚，
             # 不做任何补偿（用户 2026-11-29 明确要求）。
-            # 实机模式下由 run_live 用定时器在准确时刻按（见 note_press），
-            # 这里只负责录像回放；_timer_armed 时不要重复按。
-            if self._timer_armed:
+            # 实机模式下只由 run_live 的定时器在准确时刻按（见 note_press）；
+            # 主循环在这里按会把按键时刻取整到画面帧，所以只有录像回放走这里。
+            if self._timer_armed or not self.simulate:
                 return None
             if t - (self._t_icon or t) >= self.delay:
                 return self._do_press(t, "predict")
@@ -303,9 +354,14 @@ class EntryPause:
         self._pressed = False
         self._sp_prev = None
         self._t_start = None
+        self._t_keydown = None
 
     def set_delay(self, value: float) -> None:
         self.delay = float(value)
+
+    def note_key_down(self, t: float) -> None:
+        """记下真正发出 key_down 的时刻（与 t 同一时间轴）。只记录。"""
+        self._t_keydown = t
 
     def note_press(self, t: float, how: str) -> bool:
         """由外部定时器在真正按键的时刻调用一次：记账、进入读落点阶段。
@@ -337,21 +393,34 @@ class EntryPause:
         return self.state == "DONE"
 
     # ---- 内部 ----
+    def _watch_start(self, frame: np.ndarray, t: float) -> None:
+        """只记录：倍速键一跳亮就把这一帧记成开局帧 S。"""
+        peak = speed_peak(frame)
+        prev, self._sp_prev = self._sp_prev, peak
+        if is_game_start(prev, peak):
+            self._t_start = t
+
+    def _format_trace(self) -> str:
+        """轨迹拼成一行（单独拆出来，好测：_dump_trace 会吞掉所有异常）。"""
+        return " ".join(
+            f"{tt:.3f}:{ss.name[:4]}/{src}/{sc:.2f}/{ra:.3f}"
+            f"/m{me:.1f}/d{di:.1f}"
+            for tt, ss, src, sc, ra, me, di in self._trace)
+
     def _dump_trace(self, tag: str = "A", at: float | None = None) -> None:
         """把最近 200 帧的判定轨迹写成一行。
 
         tag=A 在确认进关时写（看 A 有没有被拖晚）；tag=PRESS 在按键时再写一次
         （看 A 到按下之间到底发生了什么，例如"B 处透明度是否有台阶"）。
-        格式：时间:状态/来源/分数/白点占比
+        格式：时间:状态/来源/分数/白点占比/m整屏亮度/d帧间差
+        （m、d 是 2026-11-30 加的，之前的行没有）
         """
         if self.simulate or not self._trace:
             return
         try:
             path = os.path.join(ROOT, "out", "quick_pause_trace.txt")
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            seq = " ".join(
-                f"{tt:.3f}:{ss.name[:4]}/{src}/{sc:.2f}/{ra:.3f}"
-                for tt, ss, src, sc, ra in self._trace)
+            seq = self._format_trace()
             head = (f"A={self._t_icon:.3f}" if self._t_icon is not None else "A=?")
             if at is not None:
                 head += f" press={at:.3f}"
@@ -426,7 +495,7 @@ class EntryPause:
 
     def _finish(self, num: int | None, width: int | None, note: str) -> None:
         gap = ((self._t_press or 0) - (self._t_icon or 0)) if self._t_icon else None
-        # A->S：攒实机数据，看 predict 的 delay 该定多少（只有 speed 模式量得到）
+        # A->S：攒实机数据，看 predict 的 delay 该定多少（speed / predict 都记）
         a_to_s = (self._t_start - self._t_icon
                   if self._t_start is not None and self._t_icon is not None
                   else None)
@@ -435,6 +504,7 @@ class EntryPause:
             "t_press": self._t_press,
             "gap": gap,
             "a_to_s": a_to_s,
+            "t_keydown": self._t_keydown,
             "frame": num,
             "width": width,
             "note": note,
@@ -448,6 +518,14 @@ class EntryPause:
               f"条宽 {width}，倍速 {spd}")
         if a_to_s is not None:
             print(f"[quick] A->S（画面跳亮到开局帧）= {a_to_s:.3f}s")
+        if self._t_keydown is not None and self._t_press is not None:
+            late = (self._t_keydown - self._t_press) * 1000.0
+            print(f"[quick] 真正发出按键 t={self._t_keydown:.4f}s"
+                  f"（比记账的按下时刻晚 {late:.1f} ms）")
+        if self._t_keydown is not None and self._t_start is not None:
+            rel = (self._t_keydown - self._t_start) * 1000.0
+            side = "晚" if rel >= 0 else "早"
+            print(f"[quick] 按键比开局帧 S {side} {abs(rel):.1f} ms")
         adv = getattr(self, "_advice", None)
         if adv is not None:
             guess = "（倍速读不到，按 1X 估）" if self._advice_guess else ""
@@ -463,6 +541,7 @@ class EntryPause:
             self._timer_armed = False
             self._sp_prev = None
             self._t_start = None
+            self._t_keydown = None
 
 
 def _tune_next(delay: float, ev: dict, tuning: bool) -> float:
@@ -507,7 +586,9 @@ def _fire(ep: EntryPause, args: argparse.Namespace, deadline: float,
     try:
         _wait_until(target_perf)
         if ep.note_press(deadline, "predict/定时") and not args.dry_run:
-            press_once(args.key, args.hold_ms)
+            t_down = press_once(args.key, args.hold_ms)
+            # target_perf = t0 + deadline，换回本局时间轴
+            ep.note_key_down(t_down - (target_perf - deadline))
     except Exception as exc:
         print(f"[quick] 定时按键失败：{exc!r}")
 
@@ -516,9 +597,11 @@ def write_log(args: argparse.Namespace, ev: dict,
               delay: float | None = None) -> None:
     """每局追加一行，攒几局就能看出 A->B 的真实分布、该取哪个 delay。"""
     import csv
-    # a_to_s 是 2026-11-30 加在末尾的列，之前的旧行这一列为空
+    # a_to_s、t_keydown 是 2026-11-30 加在末尾的列，之前的旧行为空；
+    # 已有的 csv 表头是旧的（只在新建文件时写表头），按列序对应即可。
+    # t_keydown = 真正发出 key_down 的时刻（与 t_icon/t_press 同一时间轴）
     header = ["time", "trigger", "delay", "t_icon", "t_press", "gap",
-              "frame", "width", "note", "advice", "a_to_s"]
+              "frame", "width", "note", "advice", "a_to_s", "t_keydown"]
     new = not os.path.isfile(LOG_PATH)
     try:
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
@@ -533,6 +616,7 @@ def write_log(args: argparse.Namespace, ev: dict,
                 f"{ev.get('gap') or 0:.3f}", ev.get("frame"),
                 ev.get("width"), ev.get("note"), ev.get("advice"),
                 "" if ev.get("a_to_s") is None else f"{ev['a_to_s']:.3f}",
+                "" if ev.get("t_keydown") is None else f"{ev['t_keydown']:.4f}",
             ])
         print(f"[quick] 已记一行到 {LOG_PATH}")
     except Exception as exc:
@@ -615,7 +699,7 @@ def _restore_timing() -> None:
         pass
 
 
-def press_once(key: str, hold_ms: float = 50.0) -> None:
+def press_once(key: str, hold_ms: float = 50.0) -> float:
     """发一次按键，按住时间可调。
 
     为什么是 50ms 而不是更短：按键被游戏轮询到才算数，而**进图期游戏只有
@@ -625,12 +709,16 @@ def press_once(key: str, hold_ms: float = 50.0) -> None:
 
     按住时长不影响落点：游戏响应的是 key_down，key_up 只负责放开。所以
     宁可长一点。战斗中 60fps 时 4ms 都能过，但进图期不行。
+
+    返回发出 key_down 那一刻的 perf_counter（排查按键是否迟到用）。
     """
     from waa.core.send_input import key_down, key_up
     vk = VK_ESCAPE if key == "esc" else VK_SPACE
+    t_down = time.perf_counter()
     key_down(vk)
     time.sleep(max(1.0, hold_ms) / 1000.0)
     key_up(vk)
+    return t_down
 
 
 def run_live(args: argparse.Namespace) -> int:
@@ -655,8 +743,6 @@ def run_live(args: argparse.Namespace) -> int:
     delay = float(args.delay)
     last_seq = -1
     last_state = None
-    ts_origin = None
-    perf_origin = 0.0
     last_frame = None
     t_last = 0.0
     last_new = time.perf_counter()
@@ -686,19 +772,13 @@ def run_live(args: argparse.Namespace) -> int:
                     continue
                 # 用帧自带的呈现时刻，不用"我处理到这一帧"的时刻：后者比画面
                 # 真实呈现晚一个回调延迟（进图期 10~100ms 且抖动），会让 A
-                # 和按键时刻一起抖。映射到 perf_counter 域后，目标按键墙钟
-                # = t0 + A + delay，与回调延迟无关。
-                ts = stream.latest_ts()
+                # 和按键时刻一起抖。帧时间戳与 perf_counter 同一时钟（见
+                # frame_clock），目标按键墙钟 = t0 + A + delay，与回调延迟无关。
                 now = time.perf_counter()
-                if ts > 0:
-                    if ts_origin is None:
-                        ts_origin, perf_origin = ts, now
-                    t = (ts - ts_origin) + (perf_origin - t0)
-                else:
-                    t = now - t0
+                t = frame_clock(stream.latest_ts(), now, t0)
                 action = ep.feed(frame, t)
-                if (ep.state == "WAIT" and last_state != "WAIT"
-                        and not args.dry_run):
+                # dry-run 也走定时器（_fire 里不真按），否则会一直停在 WAIT
+                if ep.state == "WAIT" and last_state != "WAIT":
                     deadline = ep.press_deadline()
                     if deadline is not None:
                         target_perf = t0 + deadline
@@ -711,7 +791,8 @@ def run_live(args: argparse.Namespace) -> int:
                 last_state = ep.state
                 if action and not args.dry_run:
                     # 不抢焦点：使用者自己保证游戏在前台
-                    press_once(args.key, args.hold_ms)
+                    t_down = press_once(args.key, args.hold_ms)
+                    ep.note_key_down(t_down - t0)
             ev = ep.events[-1]
             ev["delay_used"] = delay
             if args.log:
