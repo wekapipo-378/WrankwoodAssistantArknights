@@ -13,10 +13,8 @@ axes/*.xlsx
 !axes/WAA_标准模板.xlsx
 axes/~$*
 
-# 内部文档，不对外
-HANDOFF.md
-TEST_CHECKLIST.md
-WAA_PROGRESS.md
+# 另一个 AI 工具的工作记录，不对外
+# （HANDOFF.md / TEST_CHECKLIST.md / WAA_PROGRESS.md 自 2026-12-01 起纳入仓库）
 .workbuddy/
 
 # 第三方参考项目与归档：各自有许可证，不随源码分发
