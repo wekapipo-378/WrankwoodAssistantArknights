@@ -1676,4 +1676,151 @@ def test_run_worker_waits_for_entry_pause_and_writes_session_log(
         rt.shutdown()
 
 
+def test_blind_step_syncs_state_store_without_double_step(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """advance_blind keeps pkt_seq unchanged on real clocks; state_store must sync immediately."""
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+
+    from waa.clock.cost_bar_clock import CostBarClock
+
+    clk = CostBarClock(rate_percent=100.0, require_hud=False)
+    clk.arm(100)
+    # Simulate an armed plateau snapshot at pkt_seq=10, frame=100, uncertainty=2
+    clk._armed = True
+    clk._frame = 100
+    clk._uncertainty = 2
+    clk._snapshot = ClockSnapshot(
+        pkt_seq=10,
+        sample_ts=1.0,
+        frame=100,
+        uncertainty=2,
+        in_battle=True,
+        out_of_battle_s=0.0,
+        armed=True,
+        running=False,
+        speed_m=1.0,
+        bullet=True,
+        neg_cost=False,
+        phase=0,
+        cycle_len=30,
+        rate_percent=100.0,
+        bar_width=10,
+        warn="",
+        source="cost_bar",
+    )
+
+    store = BattleStateStore(initial_phase="运行中")
+    bus = EventBus()
+    hud = HudSnapshot(
+        pkt_seq=10,
+        sample_ts=1.0,
+        running=False,
+        pause_drawn=True,
+        speed_m=1.0,
+        bullet=True,
+        speed_drawn=True,
+        start_screen=False,
+    )
+    store.update_tick(hud, clk.snapshot())
+
+    touch = FakeTouch()
+    inp = FakeInputWin32()
+    prim = ActionPrimitives(
+        touch=touch,
+        input_win32=inp,
+        state_store=store,
+        geometry=ViewportGeometry.from_16_9(1280, 720),
+    )
+    doc = AxisDocument(
+        settings=AxisSettings(blind_step=True, end_pause=False),
+        actions=[AxisAction(id="a1", frame=101, kind="noop")],
+    )
+    sched = AxisScheduler(
+        doc=doc,
+        state_store=store,
+        event_bus=bus,
+        clock=clk,
+        primitives=prim,
+        verifier=ActionVerifier(),
+    )
+
+    # Reaching target 101 via blind_step must invoke step_one_frame exactly once (2 taps: left+right)
+    step_calls = 0
+    orig_step = prim.step_one_frame
+
+    def _counting_step(*args: Any, **kwargs: Any) -> int:
+        nonlocal step_calls
+        step_calls += 1
+        return orig_step(*args, **kwargs)
+
+    prim.step_one_frame = _counting_step  # type: ignore[method-assign]
+    reached = sched._prepare_to_frame(doc.actions[0], 101)
+    assert reached is True
+    assert step_calls == 1
+    assert clk.snapshot().frame == 101
+    assert store.clock().frame == 101
+    assert sched.current_frame() == 101
+
+    # Also verify ClockPump.advance_blind preserves frame_offset and syncs store
+    rt = WaaRuntime(
+        axes_dir=str(tmp_path / "axes"),
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    try:
+        rt.calibrate_clock(offset=20)
+        new_axis_frame = rt.clock_pump.advance_blind(2)
+        assert new_axis_frame == 22
+        assert rt.state_store.clock().frame == 22
+    finally:
+        rt.shutdown()
+
+
+def test_rate_events_respect_frame_offset_and_live_recalibration() -> None:
+    """RateEvents must be projected to raw clock space (-offset) and reported back in axis space."""
+    doc = AxisDocument(
+        actions=[
+            AxisAction(
+                id="r1",
+                frame=200,
+                frame_end=250,
+                kind="rate",
+                rate_mode="manual",
+                rate_percent=50.0,
+            ),
+        ]
+    )
+    offset_box = [50]
+    sched, store, bus, clk, _touch, _inp, _prim = _make_wired_scheduler(doc, frame=150)
+    sched._frame_offset_fn = lambda: offset_box[0]
+
+    with sched._doc_lock:
+        sched._configure_rate_events_locked(start_frame=150)
+
+    # Axis frames 200 and 251 with offset=+50 map to raw clock frames 150 and 201
+    assert clk.rate_events == [
+        RateEvent(frame=150, rate_percent=50.0, action_id="r1"),
+        RateEvent(frame=201, rate_percent=None, action_id=None),
+    ]
+
+    # When underlying clock fires raw frame 150, scheduler reports axis frame 200
+    events_seen: list[dict[str, Any]] = []
+    bus.subscribe(lambda ev: events_seen.append({"kind": ev.kind, "data": ev.data}))
+    sched._on_rate_event_applied(clk.rate_events[0])
+    assert store.snapshot().results["r1"].actual_frame == 200
+    assert any(
+        e["kind"] == "action_done" and e["data"].get("actual_frame") == 200
+        for e in events_seen
+    )
+
+    # Live recalibration (offset=-30, current axis frame=150) re-projects events to raw frames 230 & 281
+    offset_box[0] = -30
+    sched.refresh_rate_events()
+    assert clk.rate_events == [
+        RateEvent(frame=230, rate_percent=50.0, action_id="r1"),
+        RateEvent(frame=281, rate_percent=None, action_id=None),
+    ]
 

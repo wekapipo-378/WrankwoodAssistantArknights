@@ -16,6 +16,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 from waa.clock.protocol import FrameClock, RateAwareClock
@@ -245,6 +246,8 @@ class AxisScheduler:
         is_foreground_fn: Callable[[int], bool] | None = None,
         focus_window_fn: Callable[[int], bool] | None = None,
         step_enabled: bool = True,
+        advance_blind_fn: Callable[[int], int] | None = None,
+        frame_offset_fn: Callable[[], int] | None = None,
     ) -> None:
         self.doc = doc
         self.state_store = state_store
@@ -264,6 +267,8 @@ class AxisScheduler:
             focus_window_fn if focus_window_fn is not None else _default_focus_window
         )
         self.step_enabled = bool(step_enabled)
+        self._advance_blind_fn = advance_blind_fn
+        self._frame_offset_fn = frame_offset_fn
 
         self._doc_lock = threading.RLock()
         self._pending: list[AxisAction] = []
@@ -361,6 +366,29 @@ class AxisScheduler:
         return len(new_pending)
 
     # ---- Clock & Safety Checks ----
+    def _current_frame_offset(self) -> int:
+        if self._frame_offset_fn is None:
+            return 0
+        try:
+            return int(self._frame_offset_fn())
+        except Exception:
+            return 0
+
+    def _advance_blind(self, frames: int = 1) -> int:
+        """Advance clock blindly and immediately sync `state_store` so subsequent reads never lag."""
+        if self._advance_blind_fn is not None:
+            return int(self._advance_blind_fn(frames))
+        self.clock.advance_blind(frames)
+        raw_snap = self.clock.snapshot()
+        offset = self._current_frame_offset()
+        adjusted = (
+            raw_snap
+            if offset == 0
+            else replace(raw_snap, frame=max(0, int(raw_snap.frame) + offset))
+        )
+        self.state_store.update_tick(self.state_store.hud(), adjusted)
+        return int(adjusted.frame)
+
     def _clock_snap(self) -> ClockSnapshot:
         store_clk = self.state_store.clock()
         raw_clk = self.clock.snapshot()
@@ -474,10 +502,28 @@ class AxisScheduler:
         events, last = build_rate_events(self.doc.actions)
         trimmed, trimmed_last = trim_rate_events(events, start_frame)
         self._rate_last = trimmed_last
+        offset = self._current_frame_offset()
+        clock_events = (
+            [
+                RateEvent(
+                    frame=max(0, int(ev.frame) - offset),
+                    rate_percent=ev.rate_percent,
+                    action_id=ev.action_id,
+                )
+                for ev in trimmed
+            ]
+            if offset != 0
+            else trimmed
+        )
         if isinstance(self.clock, RateAwareClock) or hasattr(self.clock, "set_rate_events"):
             if hasattr(self.clock, "set_rate_callback"):
                 self.clock.set_rate_callback(self._on_rate_event_applied)
-            self.clock.set_rate_events(trimmed)  # type: ignore[union-attr]
+            self.clock.set_rate_events(clock_events)  # type: ignore[union-attr]
+
+    def refresh_rate_events(self) -> None:
+        """Re-project scheduled `RateEvent` frames to raw clock space after frame calibration."""
+        with self._doc_lock:
+            self._configure_rate_events_locked(self.current_frame())
 
     def _rate_events_done(self) -> bool:
         if self._rate_last is None:
@@ -489,10 +535,11 @@ class AxisScheduler:
     def _on_rate_event_applied(self, event: RateEvent) -> None:
         if not event.action_id:
             return
+        axis_frame = max(0, int(event.frame) + self._current_frame_offset())
         res = ActionRuntimeResult(
             action_id=event.action_id,
             status="ok",
-            actual_frame=event.frame,
+            actual_frame=axis_frame,
             note="回费速度生效",
         )
         with self._doc_lock:
@@ -502,7 +549,7 @@ class AxisScheduler:
             "action_done",
             action_id=event.action_id,
             status="ok",
-            actual_frame=event.frame,
+            actual_frame=axis_frame,
             note=res.note,
         )
 
@@ -699,7 +746,7 @@ class AxisScheduler:
                     require_bullet=True,
                     allow_blind=allow_blind,
                     allow_overshoot=True,
-                    advance_blind_fn=self.clock.advance_blind,
+                    advance_blind_fn=self._advance_blind,
                 )
                 if self.current_frame() > target:
                     logger.warning(

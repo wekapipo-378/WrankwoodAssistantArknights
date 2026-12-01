@@ -156,6 +156,14 @@ class ClockPump:
         with self._clock_lock:
             return with_frame_offset(self._clock.snapshot(), self._frame_offset)
 
+    def advance_blind(self, frames: int = 1) -> int:
+        """Advance the active clock blindly by ``frames`` and immediately sync ``state_store``."""
+        with self._clock_lock:
+            self._clock.advance_blind(frames)
+            adjusted = with_frame_offset(self._clock.snapshot(), self._frame_offset)
+        self._state_store.update_tick(self._state_store.hud(), adjusted)
+        return int(adjusted.frame)
+
     def get_frame_dict(self) -> dict[str, Any]:
         clk = self._state_store.clock()
         hud = self._state_store.hud()

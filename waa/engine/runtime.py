@@ -436,6 +436,10 @@ class WaaRuntime:
         self._clock_pump.calibrate(
             frame=frame, offset=offset, mode=mode, doc=self._doc, allow_mode_switch=not self.is_running
         )
+        with self._lock:
+            scheduler, running = self._scheduler, self.is_running
+        if running and scheduler is not None:
+            scheduler.refresh_rate_events()
 
     def _ensure_touch(self) -> Any:
         if self._touch is None:
@@ -493,6 +497,8 @@ class WaaRuntime:
             hwnd=hwnd,
             is_foreground_fn=is_foreground,
             focus_window_fn=focus_window,
+            advance_blind_fn=self._clock_pump.advance_blind,
+            frame_offset_fn=lambda: self._clock_pump.frame_offset,
         )
         self._clock_pump.set_entry_pause(doc.settings.entry_pause, on_pause=primitives.tap_space)
         self._clock_pump.set_clock_tick_callback(
@@ -829,7 +835,11 @@ class WaaRuntime:
             game_running = clk.running if clk.running is not None else hud.running
             if clk.in_battle and game_running is True:
                 self._pause_game_in_observe_mode()
-        self._event_bus.publish("frame_marked", frame=frame, action=action.model_dump(mode="json"))
+        self._event_bus.publish(
+            "frame_marked",
+            frame=frame,
+            action=action.model_dump(mode="json", by_alias=True),
+        )
         return action, frame
 
     # ---- Automatic Axis Recording ----
