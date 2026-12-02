@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { fetchMap, scheduleAxisSync, useWaaStore } from '../stores/waaStore'
 import { CLOCK_MODE_OPTIONS } from '../utils/format'
 
@@ -74,31 +74,6 @@ function onLoadStageMap(): void {
   scheduleAxisSync(true)
   void fetchMap(code, false)
 }
-
-const entryDelayInput = computed({
-  get: () =>
-    axis.value.settings.entry_pause.delay_s == null
-      ? ''
-      : String(axis.value.settings.entry_pause.delay_s),
-  set: (v: string) => {
-    const trimmed = v.trim()
-    if (!trimmed) {
-      axis.value.settings.entry_pause.delay_s = null
-    } else {
-      const n = Number(trimmed)
-      if (Number.isFinite(n)) axis.value.settings.entry_pause.delay_s = n
-    }
-    scheduleAxisSync()
-  },
-})
-
-const entryFallbackCap = computed({
-  get: () => axis.value.settings.entry_pause.fallback_cap ?? true,
-  set: (v: boolean) => {
-    axis.value.settings.entry_pause.fallback_cap = Boolean(v)
-    scheduleAxisSync()
-  },
-})
 </script>
 
 <template>
@@ -286,42 +261,10 @@ const entryFallbackCap = computed({
       <div class="pt-3 flex flex-wrap items-center justify-between gap-3">
         <div>
           <div class="text-[13.5px] font-medium text-[#33424a]">开局抢暂停</div>
-          <div class="text-[11.5px] text-[#8ba09b]">进关开战瞬间自动抢下第 0 帧暂停</div>
+          <div class="text-[11.5px] text-[#8ba09b]">进关后看到开局帧（倍速键跳亮）立刻暂停</div>
         </div>
 
         <div class="flex flex-wrap items-center gap-3">
-          <template v-if="axis.settings.entry_pause.enabled">
-            <select
-              v-model="axis.settings.entry_pause.trigger"
-              class="paper-select py-1.5 text-[12.5px]"
-              @change="onSettingChange"
-            >
-              <option value="bar">费用条触发 (bar)</option>
-              <option value="cap">条帽触发 (cap · 推荐)</option>
-              <option value="predict">预测触发 (predict)</option>
-            </select>
-            <input
-              v-model="entryDelayInput"
-              type="number"
-              step="0.01"
-              class="paper-input w-24 py-1.5 font-mono text-[12.5px]"
-              placeholder="延迟(秒)"
-              title="可选额外延迟秒数"
-            />
-            <label
-              v-if="axis.settings.entry_pause.trigger === 'predict'"
-              class="inline-flex items-center gap-1.5 text-[12.5px] text-[#33424a] cursor-pointer select-none"
-              title="预测未命中时自动回退到条帽触发 (fallback_cap)"
-            >
-              <input
-                v-model="entryFallbackCap"
-                type="checkbox"
-                class="h-3.5 w-3.5 accent-[#2e8f7e] cursor-pointer"
-              />
-              <span>条帽兜底</span>
-            </label>
-          </template>
-
           <label class="switch">
             <input
               v-model="axis.settings.entry_pause.enabled"

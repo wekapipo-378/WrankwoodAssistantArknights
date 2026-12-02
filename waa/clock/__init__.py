@@ -62,11 +62,10 @@ from .cost_sign import (
     sign_detail_roi,
 )
 from .entry_pause import (
-    DEFAULT_DELAY_S,
     EntryPause,
     EntryPauseEvent,
     TriggerMode,
-    is_entry_start,
+    is_game_start,
 )
 from .hybrid_clock import HybridClock
 from .lifecycle import (
@@ -149,8 +148,7 @@ __all__ = [
     "EntryPause",
     "EntryPauseEvent",
     "TriggerMode",
-    "DEFAULT_DELAY_S",
-    "is_entry_start",
+    "is_game_start",
     # Bar strip helpers
     "BarMeasurement",
     "STRIP_W",

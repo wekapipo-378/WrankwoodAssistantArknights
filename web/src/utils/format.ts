@@ -174,9 +174,7 @@ export function createDefaultAxis(name = '未命名轴', stageCode = ''): AxisDo
       lead_ms: { '1x': 133, '2x': 83 },
       entry_pause: {
         enabled: false,
-        trigger: 'cap',
-        delay_s: null,
-        fallback_cap: true,
+        trigger: 'speed',
       },
     },
     actions: [],
@@ -213,9 +211,8 @@ export function normalizeAxisDocument(doc: AxisDocument): AxisDocument {
       },
       entry_pause: {
         enabled: Boolean(doc.settings?.entry_pause?.enabled),
-        trigger: doc.settings?.entry_pause?.trigger ?? 'cap',
-        delay_s: doc.settings?.entry_pause?.delay_s ?? null,
-        fallback_cap: doc.settings?.entry_pause?.fallback_cap ?? true,
+        // 只剩 speed 一种触发；旧轴里的 bar / cap / predict 一律当成 speed
+        trigger: 'speed',
       },
     },
     actions: Array.isArray(doc.actions)

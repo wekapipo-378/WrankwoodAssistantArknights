@@ -17,6 +17,7 @@ from waa.clock import (
     LogicIconClock,
     RateAwareClock,
     create_clock,
+    is_game_start,
     measure_bar_strip,
 )
 from waa.clock.cost_model import EPS, SCALE, SPEED, measured_width, raw_width
@@ -83,6 +84,7 @@ def make_tick(
     *,
     bar_strip: np.ndarray | None = None,
     sign_roi: np.ndarray | None = None,
+    speed_peak: int | None = None,
 ) -> RoiTick:
     return RoiTick(
         seq=seq,
@@ -94,6 +96,7 @@ def make_tick(
         bar_strip=bar_strip,
         sign_roi=sign_roi,
         speed_white=False,
+        speed_peak=speed_peak,
     )
 
 
@@ -725,240 +728,181 @@ def test_hybrid_clock_uncertain_same_width_plateau_uses_logic():
 
 
 # ---------------------------------------------------------------------------
-# 6. EntryPause (bar / cap / predict triggers + single-fire callback safety)
+# 6. EntryPause (speed trigger only: 倍速键跳亮 = 开局帧 S)
 # ---------------------------------------------------------------------------
 
 
-def test_entry_pause_bar_trigger():
-    pauses: list[int] = []
-    ep = EntryPause(trigger="bar", on_pause=lambda: pauses.append(1), settle_s=0.4)
-
-    # IDLE -> ICON (unknown)
-    assert ep.on_tick(make_tick(1, 0.0), make_hud(1, 0.0, running=None, pause_drawn=False)) is None
+def _enter_a(ep: EntryPause, *, t0: float = 1.00, peak: int | None = 150) -> int:
+    """IDLE -> ICON -> SPEED：未开局 1 帧 + 连续 2 帧 RUNNING（A 闸门）。返回最后的 seq。"""
+    ep.on_tick(make_tick(1, 0.0, speed_peak=peak), make_hud(1, 0.0, running=None, pause_drawn=False))
     assert ep.state == "ICON"
+    ep.on_tick(make_tick(2, t0, speed_peak=peak), make_hud(2, t0, running=True))
+    assert ep.state == "ICON"
+    ep.on_tick(make_tick(3, t0 + 0.02, speed_peak=peak), make_hud(3, t0 + 0.02, running=True))
+    assert ep.state == "SPEED"
+    return 3
 
-    # ICON -> START (2 RUNNING ticks at t=1.0, 1.02)
-    ep.on_tick(make_tick(2, 1.00), make_hud(2, 1.00, running=True))
-    ep.on_tick(make_tick(3, 1.02), make_hud(3, 1.02, running=True))
-    assert ep.state == "START"
 
-    # Fade-in period (< SCAN_DELAY_S=1.0s): fake wide bar 140 must not fire
-    seq = 3
-    for k in range(1, 10):
+def test_is_game_start_jump_rule():
+    # 前一帧 < 200 且这一帧 >= 245 才算开局帧
+    assert is_game_start(185, 255) is True
+    assert is_game_start(128, 245) is True
+    # 前一帧已经偏亮（AFA 误触发的情形 214~242）不算
+    assert is_game_start(214, 255) is False
+    assert is_game_start(242, 255) is False
+    assert is_game_start(200, 255) is False
+    # 这一帧不够白不算
+    assert is_game_start(150, 244) is False
+    # 读不到亮度不算
+    assert is_game_start(None, 255) is False
+    assert is_game_start(150, None) is False
+
+
+def test_entry_pause_speed_trigger_presses_once_on_jump():
+    pauses: list[int] = []
+    ep = EntryPause(on_pause=lambda: pauses.append(1), settle_s=0.4)
+    assert ep.trigger == "speed"
+    seq = _enter_a(ep, t0=1.00, peak=150)
+
+    # A 之后倍速键一直偏暗（128~185），不按
+    for k, peak in enumerate([128, 160, 185, 170, 185]):
         seq += 1
-        t = 1.0 + k * 0.1
-        ep.on_tick(
-            make_tick(seq, t, bar_strip=make_bar_strip(140 if k < 6 else 0)),
-            make_hud(seq, t, running=True),
-        )
+        t = 1.10 + k * 0.1
+        ep.on_tick(make_tick(seq, t, speed_peak=peak), make_hud(seq, t, running=True))
     assert pauses == []
+    assert ep.state == "SPEED"
 
-    # After SCAN_DELAY_S (t >= 2.0): clean fill width=5 triggers pause ONCE
+    # 单帧从 185 跳到 255 = 开局帧 S：立刻按一次
     seq += 1
     ep.on_tick(
-        make_tick(seq, 2.05, bar_strip=make_bar_strip(5)),
-        make_hud(seq, 2.05, running=True),
+        make_tick(seq, 2.70, speed_peak=255, bar_strip=make_bar_strip(0)),
+        make_hud(seq, 2.70, running=True),
     )
     assert pauses == [1]
     assert ep.state == "REPORT"
 
-    # After settle_s (t >= 2.45): HUD shows PAUSED -> emits EntryPauseEvent
+    # 之后倍速键保持纯白，不会再按
+    seq += 1
+    ep.on_tick(make_tick(seq, 2.75, speed_peak=255), make_hud(seq, 2.75, running=False))
+    assert pauses == [1]
+
+    # settle 之后读到 PAUSED：已停住，读落点
     seq += 1
     ev = ep.on_tick(
-        make_tick(seq, 2.50, bar_strip=make_bar_strip(5)),
-        make_hud(seq, 2.50, running=False),
+        make_tick(seq, 3.15, speed_peak=255, bar_strip=make_bar_strip(5)),
+        make_hud(seq, 3.15, running=False),
     )
     assert ev is not None
+    assert ev.trigger == "speed"
     assert ev.paused is True
+    assert ev.note == "已停住"
     assert ev.landing_frame == 2
     assert ev.landing_width == 5
+    assert ev.t_icon == pytest.approx(1.00)
+    assert ev.gap_s == pytest.approx(1.70)
     assert ep.done is True
     assert pauses == [1]
 
 
-def test_entry_pause_cap_trigger():
+def test_entry_pause_speed_no_press_before_a_gate():
+    """A 之前（菜单 / 只看到 1 帧 RUNNING）倍速键跳亮也不能按：菜单里 Esc 是返回。"""
     pauses: list[int] = []
-    ep = EntryPause(trigger="cap", on_pause=lambda: pauses.append(1), settle_s=0.2)
+    ep = EntryPause(on_pause=lambda: pauses.append(1))
+    ep.on_tick(make_tick(1, 0.0, speed_peak=150), make_hud(1, 0.0, running=None, pause_drawn=False))
+    ep.on_tick(make_tick(2, 0.1, speed_peak=255), make_hud(2, 0.1, running=None, pause_drawn=False))
+    ep.on_tick(make_tick(3, 0.2, speed_peak=150), make_hud(3, 0.2, running=True))
+    ep.on_tick(make_tick(4, 0.3, speed_peak=255), make_hud(4, 0.3, running=None))
+    assert pauses == []
+    assert ep.state == "ICON"
 
-    ep.on_tick(make_tick(1, 0.0), make_hud(1, 0.0, running=None, pause_drawn=False))
-    ep.on_tick(make_tick(2, 0.5), make_hud(2, 0.5, running=True))
-    assert ep.state == "CAP"
 
-    # Feed 10 baseline frames with dark cap (cap_diff == 0)
-    seq = 2
-    for k in range(10):
-        seq += 1
-        t = 0.5 + (k + 1) * 0.02
-        ep.on_tick(
-            make_tick(seq, t, bar_strip=make_bar_strip(0, cap_bright=False)),
-            make_hud(seq, t, running=True),
-        )
+def test_entry_pause_speed_already_bright_times_out_without_press():
+    """A 认晚了（倍速键已经偏亮/纯白）：不按、不兜底，3s 后报超时。"""
+    pauses: list[int] = []
+    ep = EntryPause(on_pause=lambda: pauses.append(1))
+    seq = _enter_a(ep, t0=1.00, peak=230)
+
+    seq += 1
+    ep.on_tick(make_tick(seq, 1.10, speed_peak=255), make_hud(seq, 1.10, running=True))
+    assert pauses == []
+    assert ep.state == "SPEED"
+
+    seq += 1
+    ev = ep.on_tick(make_tick(seq, 4.05, speed_peak=255), make_hud(seq, 4.05, running=True))
+    assert ev is not None
+    assert ev.paused is False
+    assert ev.t_press is None
+    assert ev.note == "超时：没等到开局帧"
+    assert ep.done is True
     assert pauses == []
 
-    # Bright cap (+60 >= CAP_DIFF_RISE=12) fires pause immediately
-    seq += 1
-    ep.on_tick(
-        make_tick(seq, 0.80, bar_strip=make_bar_strip(0, cap_bright=True, cap_delta=40)),
-        make_hud(seq, 0.80, running=True),
-    )
-    assert pauses == [1]
-    assert ep.state == "REPORT"
 
-    # Swallowed pause test: if still running at report time, paused=False & landing_frame=None
+def test_entry_pause_speed_missing_peak_never_presses():
+    pauses: list[int] = []
+    ep = EntryPause(on_pause=lambda: pauses.append(1))
+    seq = _enter_a(ep, t0=1.00, peak=None)
+    for k in range(5):
+        seq += 1
+        t = 1.1 + k * 0.1
+        ep.on_tick(make_tick(seq, t, speed_peak=None), make_hud(seq, t, running=True))
+    assert pauses == []
+    assert ep.state == "SPEED"
+
+
+def test_entry_pause_speed_swallowed_press_reports_not_paused():
+    pauses: list[int] = []
+    ep = EntryPause(on_pause=lambda: pauses.append(1), settle_s=0.2)
+    seq = _enter_a(ep, t0=1.00, peak=180)
+    seq += 1
+    ep.on_tick(make_tick(seq, 2.70, speed_peak=255), make_hud(seq, 2.70, running=True))
+    assert pauses == [1]
     seq += 1
     ev = ep.on_tick(
-        make_tick(seq, 1.05, bar_strip=make_bar_strip(18)),
-        make_hud(seq, 1.05, running=True),
+        make_tick(seq, 2.95, speed_peak=255, bar_strip=make_bar_strip(18)),
+        make_hud(seq, 2.95, running=True),
     )
     assert ev is not None
     assert ev.paused is False
+    assert ev.note == "没停住（被吞）"
     assert ev.landing_frame is None
 
 
-def test_entry_pause_predict_trigger_and_atomic_claim():
+def test_entry_pause_auto_reset_allows_next_stage():
     pauses: list[int] = []
-    ep = EntryPause(
-        trigger="predict",
-        delay_s=1.60,
-        on_pause=lambda: pauses.append(1),
-        settle_s=0.3,
-    )
-
-    ep.on_tick(make_tick(1, 0.0), make_hud(1, 0.0, running=None, pause_drawn=False))
-    ep.on_tick(make_tick(2, 1.00), make_hud(2, 1.00, running=True))
-    ep.on_tick(make_tick(3, 1.02), make_hud(3, 1.02, running=True))
-    assert ep.state == "WAIT"
-    assert ep.press_deadline() == pytest.approx(2.60)
-
-    # Before deadline: no press
-    ep.on_tick(make_tick(4, 2.55), make_hud(4, 2.55, running=True))
-    assert pauses == []
-
-    # At deadline: fires once
-    ep.on_tick(make_tick(5, 2.60), make_hud(5, 2.60, running=True))
-    assert pauses == [1]
-    # External timer racing after press cannot claim a second press
-    assert ep.note_external_press(2.601) is False
-
+    ep = EntryPause(on_pause=lambda: pauses.append(1), settle_s=0.1, auto_reset=True)
+    seq = _enter_a(ep, t0=1.00, peak=150)
+    seq += 1
+    ep.on_tick(make_tick(seq, 2.70, speed_peak=255), make_hud(seq, 2.70, running=True))
+    seq += 1
     ev = ep.on_tick(
-        make_tick(6, 2.95, bar_strip=make_bar_strip(0, cap_bright=False)),
-        make_hud(6, 2.95, running=False),
+        make_tick(seq, 2.85, speed_peak=255, bar_strip=make_bar_strip(5)),
+        make_hud(seq, 2.85, running=False),
     )
-    assert ev is not None
-    assert ev.paused is True
-    assert ev.landing_frame == 0
+    assert ev is not None and ev.paused is True
+    assert ep.state == "IDLE"
+    assert ep.pressed is False
     assert pauses == [1]
 
 
-def test_entry_pause_defaults_and_predict_fallback_cap():
+def test_entry_pause_only_speed_and_legacy_config_maps_to_speed():
     cfg = EntryPauseConfig()
-    assert cfg.trigger == "cap"
-    assert cfg.fallback_cap is True
+    assert cfg.enabled is False
+    assert cfg.trigger == "speed"
 
-    # Default EntryPause uses cap + fallback_cap=True
-    ep_default = EntryPause()
-    assert ep_default.trigger == "cap"
-    assert ep_default.fallback_cap is True
-
-    # In predict mode with fallback_cap=True, early bright cap immediately triggers pause before deadline
-    pauses: list[int] = []
-    ep = EntryPause(
-        trigger="predict",
-        delay_s=2.0,
-        fallback_cap=True,
-        on_pause=lambda: pauses.append(1),
-        settle_s=0.2,
-    )
-    ep.on_tick(make_tick(1, 0.0), make_hud(1, 0.0, running=None, pause_drawn=False))
-    ep.on_tick(make_tick(2, 1.00), make_hud(2, 1.00, running=True))
-    ep.on_tick(make_tick(3, 1.02), make_hud(3, 1.02, running=True))
-    assert ep.state == "WAIT"
-    assert ep.press_deadline() == pytest.approx(3.00)
-
-    # Feed baseline dark-cap frames well before deadline (t=1.04..1.22)
-    seq = 3
-    for k in range(10):
-        seq += 1
-        t = 1.04 + k * 0.02
-        ep.on_tick(
-            make_tick(seq, t, bar_strip=make_bar_strip(0, cap_bright=False)),
-            make_hud(seq, t, running=True),
+    # 旧轴文件里的 bar / cap / predict 以及 delay_s / fallback_cap 字段仍能读入，一律当成 speed
+    for old in ("bar", "cap", "predict"):
+        legacy = EntryPauseConfig.model_validate(
+            {"enabled": True, "trigger": old, "delay_s": 1.72, "fallback_cap": True}
         )
-    assert pauses == []
+        assert legacy.enabled is True
+        assert legacy.trigger == "speed"
+        assert "delay_s" not in legacy.model_dump()
+        assert "fallback_cap" not in legacy.model_dump()
 
-    # Cap brightens early at t=1.26 (< 3.00 deadline) -> fallback_cap fires immediately
-    seq += 1
-    ep.on_tick(
-        make_tick(seq, 1.26, bar_strip=make_bar_strip(0, cap_bright=True, cap_delta=45)),
-        make_hud(seq, 1.26, running=True),
-    )
-    assert pauses == [1]
-    assert ep.state == "REPORT"
-    assert ep.press_deadline() is None
-    # External timer cannot claim a duplicate press after fallback_cap already fired
-    assert ep.note_external_press(1.27) is False
+    with pytest.raises(ValueError):
+        EntryPauseConfig.model_validate({"trigger": "something_else"})
 
-    seq += 1
-    ev = ep.on_tick(
-        make_tick(seq, 1.50, bar_strip=make_bar_strip(0, cap_bright=True)),
-        make_hud(seq, 1.50, running=False),
-    )
-    assert ev is not None
-    assert ev.trigger == "predict+cap"
-    assert ev.paused is True
-    assert ep.done is True
-    assert pauses == [1]
-
-
-def test_entry_pause_predict_external_press_with_timespan_offset_prevents_double_fire():
-    pauses: list[int] = []
-    ep = EntryPause(
-        trigger="predict",
-        delay_s=1.0,
-        fallback_cap=False,
-        on_pause=lambda: pauses.append(1),
-        settle_s=0.25,
-    )
-    # Simulate WGC timespan_s offset by +1000.0 relative to perf_counter mono_s
-    offset = 1000.0
-    ep.on_tick(
-        RoiTick(1, 10.0, 10.0 + offset, GEOM_1080, None, None, None, None),
-        make_hud(1, 10.0, running=None, pause_drawn=False),
-    )
-    ep.on_tick(
-        RoiTick(2, 11.0, 11.0 + offset, GEOM_1080, None, None, None, None),
-        make_hud(2, 11.0, running=True),
-    )
-    ep.on_tick(
-        RoiTick(3, 11.02, 11.02 + offset, GEOM_1080, None, None, None, None),
-        make_hud(3, 11.02, running=True),
-    )
-    assert ep.state == "WAIT"
-    # press_deadline() must be in perf_counter (mono_s) domain: 11.0 + 1.0 + 1000.0 = 1012.0
-    deadline = ep.press_deadline()
-    assert deadline == pytest.approx(1012.0)
-
-    # External precision timer claims the press at perf_counter=1012.0
-    assert ep.note_external_press(1012.0, why="predict/timer") is True
-    assert ep.note_external_press(1012.001, why="predict/timer") is False
-    assert ep.state == "REPORT"
-    assert ep.press_deadline() is None
-
-    # Subsequent tick past deadline does NOT invoke on_pause again
-    ep.on_tick(
-        RoiTick(4, 12.05, 12.05 + offset, GEOM_1080, None, None, make_bar_strip(0), None),
-        make_hud(4, 12.05, running=False),
-    )
-    assert pauses == []
-
-    # After settle_s (12.0 + 0.25 = 12.25 in timespan domain), REPORT finishes cleanly
-    ev = ep.on_tick(
-        RoiTick(5, 12.30, 12.30 + offset, GEOM_1080, None, None, make_bar_strip(0), None),
-        make_hud(5, 12.30, running=False),
-    )
-    assert ev is not None
-    assert ev.trigger == "predict/timer"
-    assert ev.paused is True
-    assert ev.landing_frame == 0
-    assert ep.done is True
-    assert pauses == []
+    # 状态机本身只接受 speed
+    for old in ("bar", "cap", "predict"):
+        with pytest.raises(ValueError):
+            EntryPause(trigger=old)  # type: ignore[arg-type]

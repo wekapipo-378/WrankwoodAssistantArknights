@@ -22,6 +22,9 @@ class RoiTick:
     bar_strip: Any
     sign_roi: Any
     speed_white: bool = False
+    # 倍速键白字区域（SPEED_WHITE_ROI）里最亮的灰度值 0..255；None = 没取到。
+    # 开局暂停的 speed 触发用它判"单帧从暗跳成纯白"（开局帧 S）。
+    speed_peak: int | None = None
 
 
 @dataclass(frozen=True)

@@ -54,10 +54,19 @@ def _new_action_id() -> str:
 
 
 class EntryPauseConfig(BaseModel):
+    """进图开局暂停：只有 speed（倍速键跳亮 = 开局帧 S）一种触发方式。"""
+
     enabled: bool = False
-    trigger: Literal["bar", "cap", "predict"] = "cap"
-    delay_s: float | None = None
-    fallback_cap: bool = True
+    trigger: Literal["speed"] = "speed"
+
+    @field_validator("trigger", mode="before")
+    @classmethod
+    def _legacy_trigger_to_speed(cls, v: Any) -> Any:
+        # 旧轴文件里的 bar / cap / predict 已删除，读进来一律当成 speed；
+        # 旧字段 delay_s / fallback_cap 由 pydantic 默认忽略。
+        if v in ("bar", "cap", "predict"):
+            return "speed"
+        return v
 
 
 class LeadMsConfig(BaseModel):

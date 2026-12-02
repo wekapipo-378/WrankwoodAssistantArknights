@@ -43,7 +43,6 @@ _FIELD_LABELS: dict[str, str] = {
     "x2": "2倍速提前量",
     "entry_pause": "入场暂停",
     "trigger": "触发方式",
-    "delay_s": "延迟秒数",
     "actions": "动作列表",
     "id": "动作ID",
     "frame": "帧号",
@@ -285,7 +284,7 @@ def build_ai_conversion_prompt() -> str:
             "pause_on_mark": True,
             "blind_step": False,
             "lead_ms": {"1x": 133, "2x": 83},
-            "entry_pause": {"enabled": False, "trigger": "bar", "delay_s": None},
+            "entry_pause": {"enabled": False, "trigger": "speed"},
         },
         "actions": [
             {
@@ -349,7 +348,7 @@ def build_ai_conversion_prompt() -> str:
         "   - `clock_mode`: `\"cost_bar\"` | `\"logic_icon\"` | `\"hybrid\"`\n"
         "   - `default_2x` / `start_pause` / `end_pause` / `pause_on_mark` / `blind_step`: 布尔值\n"
         "   - `lead_ms`: `{\"1x\": 133, \"2x\": 83}`（单位毫秒）\n"
-        "   - `entry_pause`: `{\"enabled\": false, \"trigger\": \"bar\"|\"cap\"|\"predict\", \"delay_s\": null}`\n"
+        "   - `entry_pause`: `{\"enabled\": false, \"trigger\": \"speed\"}`\n"
         "4. `actions[]` 每条动作字段：\n"
         "   - `id`: 唯一字符串（如 `\"act_0001\"`）\n"
         "   - `frame`: 起始逻辑帧（>= 0 整数，30 帧 = 1 秒）\n"

@@ -1,52 +1,51 @@
 """Battle-entry quick-pause state machine consuming `RoiTick` + `HudSnapshot`.
 
-Streamlined from `tools/quick_pause.py` with zero Win32/WGC/filesystem coupling.
-Supports all three trigger modes (`bar`, `cap`, `predict`) and executes the actual
-pause via an injected `on_pause` callback protected by an atomic single-fire lock.
+只有一种触发方式：speed（倍速键跳亮 = 开局帧 S，见 GLOSSARY.md / HANDOFF 4.18）。
+
+- A（暂停键出现，连续 2 帧 RUNNING）只当闸门：防止在菜单里看到倍速键变亮就按键。
+- A 之后盯倍速键白字区域的最亮像素：上一帧 < ``SPEED_DARK_MAX``、这一帧
+  >= ``SPEED_WHITE_MIN``，就是开局帧 S，立刻按。不预测、不补偿。
+- A 之后 ``GIVE_UP_S`` 秒没等到 S 就报"超时：没等到开局帧"，不补按、不兜底。
+
+Zero Win32/WGC/filesystem coupling; the actual key press goes through the injected
+`on_pause` callback protected by an atomic single-fire lock.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
-import time
-from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-import numpy as np
-
 from waa.domain.state import HudSnapshot, RoiTick
 
-from .cost_bar_clock import BarMeasurement, classify_bar_strip, measure_bar_strip
+from .cost_bar_clock import classify_bar_strip
 
 logger = logging.getLogger("waa.clock.entry_pause")
 
-TriggerMode = Literal["bar", "cap", "predict"]
+TriggerMode = Literal["speed"]
 
-SCAN_DELAY_S = 1.0
+# A 之后这么久还没等到开局帧就放弃（录像里 A->S 最长约 1.73s，实机 1.79s）
 GIVE_UP_S = 3.0
-CAP_DIFF_RISE = 12.0
-CAP_BASE_FAR = 6
-CAP_BASE_SPAN = 20
-DEFAULT_DELAY_S = 1.65
+# 开局帧判据（跳变）：倍速键白字区域最亮像素，前一帧低于 SPEED_DARK_MAX、
+# 这一帧到 SPEED_WHITE_MIN 以上。录像真开局前一帧都在 128~185；
+# AFA 的"有 >=245 就算"会被前一帧已是 214~242 的画面误触发。
+SPEED_DARK_MAX = 200
+SPEED_WHITE_MIN = 245
+# 按完多久读落点（要等按键生效 + 图标翻面）
 SETTLE_S = 0.45
-HISTORY = 8
-START_MAX_W = 60
 
 
-def is_entry_start(width: int, history: Sequence[int]) -> bool:
-    """Return True when ``width`` represents the first clean cost-bar fill at entry.
-
-    Before frame 2, bar width is either empty (0..2) or a semi-transparent HUD fade-in
-    artifact (>=100). A clean fill of 4..60 preceded by empty/artifact history marks start.
-    """
-    if not (4 <= int(width) <= START_MAX_W):
-        return False
-    if len(history) < 3:
-        return False
-    return max(history) >= 100 or max(history) <= 2
+def is_game_start(prev_peak: int | None, peak: int | None) -> bool:
+    """倍速键是否在这一帧从暗跳成纯白（= 开局帧 S）。"""
+    return (
+        prev_peak is not None
+        and peak is not None
+        and int(prev_peak) < SPEED_DARK_MAX
+        and int(peak) >= SPEED_WHITE_MIN
+    )
 
 
 @dataclass(frozen=True)
@@ -64,42 +63,35 @@ class EntryPauseEvent:
 
 
 class EntryPause:
-    """State machine: `IDLE -> ICON -> (START | CAP | WAIT) -> REPORT -> DONE`."""
+    """State machine: `IDLE -> ICON -> SPEED -> REPORT -> DONE`."""
 
     def __init__(
         self,
         *,
-        trigger: TriggerMode = "cap",
-        delay_s: float | None = None,
+        trigger: TriggerMode = "speed",
         on_pause: Callable[[], None] | None = None,
         auto_reset: bool = False,
         settle_s: float = SETTLE_S,
-        fallback_cap: bool = True,
     ) -> None:
-        if trigger not in ("bar", "cap", "predict"):
+        if trigger != "speed":
             raise ValueError(f"Unsupported entry_pause trigger: {trigger!r}")
         self.trigger: TriggerMode = trigger
-        self.delay_s = float(DEFAULT_DELAY_S if delay_s is None else delay_s)
         self._on_pause = on_pause
         self.auto_reset = bool(auto_reset)
         self.settle_s = max(0.0, float(settle_s))
-        self.fallback_cap = bool(fallback_cap)
 
         self._press_lock = threading.Lock()
         self.state: str = "IDLE"
         self.events: list[EntryPauseEvent] = []
 
         self._pressed = False
-        self._press_why: str = trigger
         self._run = 0
         self._gap = 99
         self._t_first_run: float | None = None
         self._t_icon: float | None = None
         self._t_press: float | None = None
-        self._ts_offset: float | None = None
+        self._sp_prev: int | None = None
         self._report_at = 0.0
-        self._widths: deque[int] = deque(maxlen=HISTORY)
-        self._diffs: deque[float] = deque(maxlen=CAP_BASE_SPAN + 10)
 
     @property
     def done(self) -> bool:
@@ -114,48 +106,18 @@ class EntryPause:
     def last_event(self) -> EntryPauseEvent | None:
         return self.events[-1] if self.events else None
 
-    def set_delay(self, delay_s: float) -> None:
-        self.delay_s = float(delay_s)
-
     def reset(self) -> None:
         """Reset state machine for a new stage run."""
         with self._press_lock:
             self._pressed = False
         self.state = "IDLE"
-        self._press_why = self.trigger
         self._run = 0
         self._gap = 99
         self._t_first_run = None
         self._t_icon = None
         self._t_press = None
-        self._ts_offset = None
+        self._sp_prev = None
         self._report_at = 0.0
-        self._widths.clear()
-        self._diffs.clear()
-
-    def press_deadline(self) -> float | None:
-        """Return target ``perf_counter`` press timestamp once icon appears in `predict` mode."""
-        if (
-            self.trigger != "predict"
-            or self._t_icon is None
-            or self.state != "WAIT"
-            or self.pressed
-        ):
-            return None
-        offset = self._ts_offset if self._ts_offset is not None else 0.0
-        return self._t_icon + self.delay_s + offset
-
-    def note_external_press(self, t: float | None = None, why: str = "predict/timer") -> bool:
-        """Atomically record a pause triggered by an external high-precision timer."""
-        if not self._claim_press():
-            return False
-        raw_t = time.perf_counter() if t is None else float(t)
-        offset = self._ts_offset if self._ts_offset is not None else 0.0
-        self._t_press = raw_t - offset
-        self._press_why = why
-        self._report_at = self._t_press + self.settle_s
-        self.state = "REPORT"
-        return True
 
     def _claim_press(self) -> bool:
         with self._press_lock:
@@ -164,11 +126,10 @@ class EntryPause:
             self._pressed = True
             return True
 
-    def _trigger_pause(self, t: float, why: str) -> None:
+    def _trigger_pause(self, t: float) -> None:
         if not self._claim_press():
             return
         self._t_press = float(t)
-        self._press_why = why
         self._report_at = self._t_press + self.settle_s
         self.state = "REPORT"
         if self._on_pause is not None:
@@ -176,16 +137,6 @@ class EntryPause:
                 self._on_pause()
             except Exception:
                 logger.exception("EntryPause on_pause callback failed")
-
-    def _cap_started(self, bar: BarMeasurement) -> bool:
-        diff = float(bar.cap_diff)
-        started = False
-        if bar.phase is not None and bar.width <= 40 and len(self._diffs) >= CAP_BASE_FAR + 2:
-            hist = list(self._diffs)
-            base = float(np.median(hist[-CAP_BASE_SPAN:-CAP_BASE_FAR]))
-            started = (diff - base) >= CAP_DIFF_RISE
-        self._diffs.append(diff)
-        return started
 
     def _finish(
         self,
@@ -200,7 +151,7 @@ class EntryPause:
             else None
         )
         ev = EntryPauseEvent(
-            trigger=self._press_why,
+            trigger=self.trigger,
             t_icon=self._t_icon,
             t_press=self._t_press,
             gap_s=gap,
@@ -225,11 +176,6 @@ class EntryPause:
         if self.state == "DONE":
             return None
 
-        if tick.timespan_s > 0.0 and tick.mono_s > 0.0:
-            offset = float(tick.mono_s) - float(tick.timespan_s)
-            if self._ts_offset is None or offset < self._ts_offset:
-                self._ts_offset = offset
-
         t = tick.timespan_s if tick.timespan_s > 0.0 else tick.mono_s
         running = None if hud.start_screen else hud.running
 
@@ -244,61 +190,35 @@ class EntryPause:
 
         if self.state == "ICON":
             if running is True:
+                # 上一次 RUNNING 在 2 帧以内就接着数：HUD 淡入期中间掉一帧 UNKNOWN
+                # 不该把 A 整个推后。
                 if self._gap <= 2:
                     self._run += 1
                 else:
                     self._run = 1
                     self._t_first_run = t
                 self._gap = 0
-                need = 1 if self.trigger == "cap" else 2
-                if self._run >= need:
+                if self._run >= 2:
+                    # A 记"第一次看到"的时刻，不是确认的那一帧
                     self._t_icon = self._t_first_run if self._t_first_run is not None else t
-                    self._widths.clear()
-                    self._diffs.clear()
-                    if self.trigger == "predict":
-                        self.state = "WAIT"
-                    elif self.trigger == "cap":
-                        self.state = "CAP"
-                    else:
-                        self.state = "START"
+                    # 确认 A 的这一帧就开始记倍速键亮度，下一帧才能判跳变。
+                    # A 认晚了（倍速键已经是白的）不会触发，只会走超时。
+                    self._sp_prev = tick.speed_peak
+                    self.state = "SPEED"
             else:
                 self._gap += 1
                 if self._gap > 2:
                     self._run = 0
             return None
 
-        if self.state == "CAP":
-            bar = classify_bar_strip(tick.bar_strip)
-            if self._cap_started(bar):
-                self._trigger_pause(t, "cap")
+        if self.state == "SPEED":
+            peak = tick.speed_peak
+            prev, self._sp_prev = self._sp_prev, peak
+            if is_game_start(prev, peak):
+                self._trigger_pause(t)
                 return None
             if t - (self._t_icon if self._t_icon is not None else t) > GIVE_UP_S:
-                return self._finish(None, None, False, "超时：没等到条帽亮")
-            return None
-
-        if self.state == "WAIT":
-            if self.pressed:
-                return None
-            if self.fallback_cap and tick.bar_strip is not None:
-                bar = classify_bar_strip(tick.bar_strip)
-                if self._cap_started(bar):
-                    self._trigger_pause(t, "predict+cap")
-                    return None
-            if t - (self._t_icon if self._t_icon is not None else t) >= self.delay_s:
-                self._trigger_pause(t, "predict")
-            return None
-
-        if self.state == "START":
-            width = max(0, measure_bar_strip(tick.bar_strip)[0])
-            elapsed = t - (self._t_icon if self._t_icon is not None else t)
-            hist = list(self._widths)
-            hit = elapsed >= SCAN_DELAY_S and is_entry_start(width, hist[:-1] if hist else [])
-            self._widths.append(width)
-            if hit:
-                self._trigger_pause(t, "bar")
-                return None
-            if elapsed > GIVE_UP_S:
-                return self._finish(None, None, False, "超时：没等到费用条动")
+                return self._finish(None, None, False, "超时：没等到开局帧")
             return None
 
         if self.state == "REPORT":

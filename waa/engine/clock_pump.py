@@ -18,7 +18,6 @@ from waa.domain.geometry import ViewportGeometry
 from waa.domain.state import ClockSnapshot, FramePacket, RoiTick
 from waa.perception import HudDetector, OcrService, StageDetector
 from waa.platform import CaptureBus, find_game_window
-from waa.platform.timing import HighResTimer, wait_until
 
 from .event_bus import EventBus
 from .state_store import BattleStateStore
@@ -96,9 +95,6 @@ class ClockPump:
         self._clock.arm(0)
         self._frame_offset: int = 0
         self._entry_pause: EntryPause | None = None
-        self._entry_pause_on_pause: Callable[[], None] | None = None
-        self._entry_pause_cancel: threading.Event = threading.Event()
-        self._entry_pause_timer_armed_for: EntryPause | None = None
         self._last_speed_white: bool = False
 
         self._stop_event = threading.Event()
@@ -224,86 +220,28 @@ class ClockPump:
 
         threading.Thread(target=_fire, name="waa-entry-pause-fire", daemon=True).start()
 
-    def _arm_entry_pause_timer(
-        self,
-        ep: EntryPause,
-        deadline: float,
-        on_pause: Callable[[], None] | None,
-        cancel_ev: threading.Event,
-    ) -> None:
-        def _timer_worker() -> None:
-            try:
-                target = float(deadline) - 0.0015
-                with HighResTimer(1):
-                    while (
-                        not cancel_ev.is_set()
-                        and not self._stop_event.is_set()
-                        and not ep.pressed
-                        and not ep.done
-                    ):
-                        rem = target - time.perf_counter()
-                        if rem <= 0.025:
-                            break
-                        cancel_ev.wait(timeout=min(0.02, rem - 0.02))
-                    if (
-                        cancel_ev.is_set()
-                        or self._stop_event.is_set()
-                        or ep.pressed
-                        or ep.done
-                    ):
-                        return
-                    wait_until(target)
-                if (
-                    cancel_ev.is_set()
-                    or self._stop_event.is_set()
-                    or ep.pressed
-                    or ep.done
-                ):
-                    return
-                if ep.note_external_press(time.perf_counter(), why="predict/timer"):
-                    if on_pause is not None:
-                        on_pause()
-            except Exception:
-                logger.exception("EntryPause precision timer failed")
-
-        threading.Thread(target=_timer_worker, name="waa-entry-pause-timer", daemon=True).start()
-
     def set_entry_pause(
         self,
         cfg: EntryPause | EntryPauseConfig | None,
         *,
         on_pause: Callable[[], None] | None = None,
     ) -> None:
-        self._entry_pause_cancel.set()
-        self._entry_pause_cancel = threading.Event()
-        self._entry_pause_timer_armed_for = None
-
         if cfg is None:
             self._entry_pause = None
-            self._entry_pause_on_pause = None
         elif isinstance(cfg, EntryPause):
-            raw_cb = on_pause if on_pause is not None else getattr(cfg, "_on_pause", None)
-            self._entry_pause_on_pause = raw_cb
             if getattr(cfg, "_on_pause", None) is not None:
                 orig_cb = cfg._on_pause
                 cfg._on_pause = lambda fn=orig_cb: self._spawn_entry_pause_callback(fn)
             self._entry_pause = cfg
         elif cfg.enabled and not self._state_store.clock().in_battle:
-            self._entry_pause_on_pause = on_pause
             async_cb = (
                 (lambda fn=on_pause: self._spawn_entry_pause_callback(fn))
                 if on_pause is not None
                 else None
             )
-            self._entry_pause = EntryPause(
-                trigger=cfg.trigger,
-                delay_s=cfg.delay_s,
-                fallback_cap=cfg.fallback_cap,
-                on_pause=async_cb,
-            )
+            self._entry_pause = EntryPause(trigger=cfg.trigger, on_pause=async_cb)
         else:
             self._entry_pause = None
-            self._entry_pause_on_pause = None
 
     # ---- Clock Configuration & Calibration ----
     def switch_clock(
@@ -398,7 +336,6 @@ class ClockPump:
             self._thread.start()
 
     def stop(self) -> None:
-        self._entry_pause_cancel.set()
         self._stop_event.set()
         with self._lock:
             t, self._thread = self._thread, None
@@ -494,16 +431,6 @@ class ClockPump:
                     landing_frame=ev.landing_frame,
                     note=ev.note,
                 )
-            elif not entry_pause.done and not entry_pause.pressed:
-                deadline = entry_pause.press_deadline()
-                if deadline is not None and self._entry_pause_timer_armed_for is not entry_pause:
-                    self._entry_pause_timer_armed_for = entry_pause
-                    self._arm_entry_pause_timer(
-                        entry_pause,
-                        deadline,
-                        self._entry_pause_on_pause,
-                        self._entry_pause_cancel,
-                    )
 
         with self._clock_lock:
             clk = with_frame_offset(self._clock.on_tick(tick, hud), self._frame_offset)

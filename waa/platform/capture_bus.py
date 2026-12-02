@@ -161,12 +161,14 @@ def extract_roi_tick(
     sign_roi = _extract_gray_roi(bgr, sign_box, SIGN_ROI_SIZE)
 
     speed_white = False
+    speed_peak: int | None = None
     if bgr.size > 0 and bgr.shape[0] > 0 and bgr.shape[1] > 0:
         wx0, wy0, wx1, wy1 = _clamp_box(white_box, int(bgr.shape[1]), int(bgr.shape[0]))
         wpatch = bgr[wy0:wy1, wx0:wx1]
         if wpatch.size > 0:
             wgray = _to_gray(wpatch)
             speed_white = bool(np.any(wgray >= SPEED_WHITE_MIN))
+            speed_peak = int(wgray.max())
 
     return RoiTick(
         seq=int(seq),
@@ -178,6 +180,7 @@ def extract_roi_tick(
         bar_strip=bar_strip,
         sign_roi=sign_roi,
         speed_white=speed_white,
+        speed_peak=speed_peak,
     )
 
 

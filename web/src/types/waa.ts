@@ -2,15 +2,13 @@ export type ActionKind = 'deploy' | 'skill' | 'retreat' | 'pause' | 'rate' | 'no
 export type Direction = 'up' | 'down' | 'left' | 'right'
 export type ClockMode = 'cost_bar' | 'logic_icon' | 'hybrid'
 export type NegativeCostMode = 'auto' | 'on' | 'off'
-export type EntryPauseTrigger = 'bar' | 'cap' | 'predict'
+export type EntryPauseTrigger = 'speed'
 export type RateMode = 'auto' | 'manual'
 export type ActionRunStatus = 'pending' | 'running' | 'ok' | 'failed' | 'skipped'
 
 export interface EntryPauseConfig {
   enabled: boolean
   trigger: EntryPauseTrigger
-  delay_s: number | null
-  fallback_cap?: boolean
 }
 
 export interface LeadMsConfig {

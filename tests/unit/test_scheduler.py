@@ -1539,7 +1539,7 @@ def test_clock_pump_entry_pause_async_and_precision_timer_and_uncertainty() -> N
     assert fd["uncertainty"] == 3
     assert fd["time_text"] == "00:08:00"
 
-    # Reset store out-of-battle and configure predict EntryPause with short delay (0.04s)
+    # Reset store out-of-battle and configure speed EntryPause (倍速键跳亮 = 开局帧 S)
     store.update_tick(
         HudSnapshot(2, 1.1, None, False, 1.0, False, False),
         ClockSnapshot(2, 1.1, frame=0, in_battle=False, running=None),
@@ -1552,27 +1552,36 @@ def test_clock_pump_entry_pause_async_and_precision_timer_and_uncertainty() -> N
         fired_ev.set()
 
     pump_thread_id = threading.get_ident()
-    pump.set_entry_pause(
-        EntryPauseConfig(enabled=True, trigger="predict", delay_s=0.04, fallback_cap=False),
-        on_pause=_on_pause,
-    )
+    pump.set_entry_pause(EntryPauseConfig(enabled=True), on_pause=_on_pause)
+    assert pump.entry_pause is not None and pump.entry_pause.trigger == "speed"
     t0 = time.perf_counter()
-    hud_stub.running_val = None
-    pump._process_tick(RoiTick(3, t0, t0, geom, None, None, None, None, speed_white=False))
-    hud_stub.running_val = True
-    pump._process_tick(RoiTick(4, t0 + 0.005, t0 + 0.005, geom, None, None, None, None, speed_white=True))
-    pump._process_tick(RoiTick(5, t0 + 0.010, t0 + 0.010, geom, None, None, None, None, speed_white=True))
-    assert pump.last_speed_white is True
 
-    # Precision timer fires off the pump thread within ~0.2s without waiting for another tick
+    def _tick(seq: int, dt: float, peak: int, white: bool) -> RoiTick:
+        return RoiTick(
+            seq, t0 + dt, t0 + dt, geom, None, None, None, None,
+            speed_white=white, speed_peak=peak,
+        )
+
+    hud_stub.running_val = None
+    pump._process_tick(_tick(3, 0.000, 150, False))
+    hud_stub.running_val = True
+    # A 闸门：连续 2 帧 RUNNING，倍速键仍偏暗
+    pump._process_tick(_tick(4, 0.005, 150, False))
+    pump._process_tick(_tick(5, 0.010, 160, False))
+    assert pump.last_speed_white is False
+    assert pause_threads == []
+
+    # 倍速键单帧跳成纯白 -> 按键回调在泵线程之外异步执行
+    pump._process_tick(_tick(6, 0.015, 255, True))
+    assert pump.last_speed_white is True
     assert fired_ev.wait(timeout=1.0)
     assert len(pause_threads) == 1
     assert pause_threads[0] != pump_thread_id
     assert pump.entry_pause is not None and pump.entry_pause.pressed is True
 
-    # A subsequent tick past deadline must NOT double-fire
-    t_late = time.perf_counter() + 0.2
-    pump._process_tick(RoiTick(6, t_late, t_late, geom, None, None, None, None, speed_white=True))
+    # 倍速键保持纯白也不会再按第二次
+    pump._process_tick(_tick(7, 0.020, 255, True))
+    time.sleep(0.05)
     assert len(pause_threads) == 1
     pump.stop()
 
@@ -1600,7 +1609,7 @@ def test_run_worker_waits_for_entry_pause_and_writes_session_log(
             settings=AxisSettings(
                 default_2x=True,
                 start_pause=True,
-                entry_pause=EntryPauseConfig(enabled=True, trigger="cap", fallback_cap=True),
+                entry_pause=EntryPauseConfig(enabled=True, trigger="speed"),
             ),
             actions=[],
         )
@@ -1611,7 +1620,7 @@ def test_run_worker_waits_for_entry_pause_and_writes_session_log(
         )
 
         # Install an EntryPause that becomes DONE asynchronously after 60ms
-        ep = EntryPause(trigger="cap", on_pause=lambda: None, settle_s=0.05)
+        ep = EntryPause(trigger="speed", on_pause=lambda: None, settle_s=0.05)
         rt.clock_pump.set_entry_pause(ep)
         order: list[str] = []
 

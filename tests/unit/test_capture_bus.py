@@ -195,11 +195,13 @@ class TestCaptureBusTwoTier:
         frame = np.full((h, w, 3), 240, dtype=np.uint8)
         t_dark = extract_roi_tick(frame, seq=1, timespan_s=1.0, mono_s=1.0, geom=geom)
         assert t_dark.speed_white is False
+        assert t_dark.speed_peak == 240
 
         wx0, wy0, wx1, wy1 = geom.ui_top_box_ref_to_content(*SPEED_WHITE_ROI_REF)
         frame[(wy0 + wy1) // 2, (wx0 + wx1) // 2] = (255, 255, 255)
         t_white = extract_roi_tick(frame, seq=2, timespan_s=2.0, mono_s=2.0, geom=geom)
         assert t_white.speed_white is True
+        assert t_white.speed_peak == 255
 
     def test_nonpositive_timespan_degrades_to_mono_clock(self) -> None:
         bus = CaptureBus()

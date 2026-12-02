@@ -121,9 +121,7 @@ def test_axis_settings_defaults_and_entry_pause():
     assert s.pause_on_mark is True
     assert s.blind_step is False
     assert s.lead_ms == LeadMsConfig(x1=133, x2=83)
-    assert s.entry_pause == EntryPauseConfig(
-        enabled=False, trigger="cap", delay_s=None, fallback_cap=True
-    )
+    assert s.entry_pause == EntryPauseConfig(enabled=False, trigger="speed")
 
 
 def test_axis_action_validation_and_properties():
@@ -169,7 +167,7 @@ def test_axis_document_json_roundtrip_and_helpers():
             cost_rates=[100.0, 50.0],
             clock_mode="hybrid",
             lead_ms=LeadMsConfig.model_validate({"1x": 140, "2x": 80}),
-            entry_pause=EntryPauseConfig(enabled=True, trigger="predict", delay_s=0.35),
+            entry_pause=EntryPauseConfig(enabled=True, trigger="speed"),
         ),
         actions=[
             AxisAction(id="dup", frame=30, kind="deploy", unit="桃金娘", pos="C3", dir="左"),
