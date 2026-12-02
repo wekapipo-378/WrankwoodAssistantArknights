@@ -26,15 +26,16 @@ from waa.engine.event_bus import EventBus
 from waa.engine.primitives import (
     CANCEL_PENDING_DEPLOY_RATIO,
     DEPLOY_CARD_RATIO,
+    DEPLOY_DRAG_STEP,
     DEPLOY_DRAG_STEPS,
     DIRECTION_DX,
+    DRAG_MIDDLE_WAIT,
+    DROP_HOLD,
     PAUSE_LEFT_RATIO,
     PAUSE_RIGHT_RATIO,
     SKILL_KEY,
     ActionPrimitives,
     clamp_direction_swipe,
-    cubic_spline_progress,
-    generate_spline_trajectory,
 )
 from waa.engine.state_store import BattleStateStore
 from waa.engine.verifier import ActionVerifier
@@ -862,37 +863,16 @@ def test_clamp_direction_swipe_shifts_inward_at_right_edge_and_bounds_trajectory
         assert safe_top <= y <= safe_bottom
 
 
-def test_cubic_spline_progress_and_trajectory_ease_out(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_drag_card_to_tile_uniform_steps_like_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    """与 main 一致：中间点 -> 落点匀速 10 步，每步 20ms；落点停 0.08s 再抬手。"""
+    waits: list[float] = []
     monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
 
-    # Exact endpoints and clamping
-    assert cubic_spline_progress(-0.5) == pytest.approx(0.0)
-    assert cubic_spline_progress(0.0) == pytest.approx(0.0)
-    assert cubic_spline_progress(1.0) == pytest.approx(1.0)
-    assert cubic_spline_progress(1.5) == pytest.approx(1.0)
+    assert DEPLOY_DRAG_STEPS == 10
+    assert DEPLOY_DRAG_STEP == pytest.approx(0.02)
+    assert DRAG_MIDDLE_WAIT == pytest.approx(0.2)
+    assert DROP_HOLD == pytest.approx(0.08)
 
-    # Fast start + ease-out deceleration: first half covers >50% of distance
-    p_quarter = cubic_spline_progress(0.25)
-    p_half = cubic_spline_progress(0.50)
-    p_three_quarter = cubic_spline_progress(0.75)
-    assert p_quarter > 0.25
-    assert p_half > 0.50
-    assert (p_half - 0.0) > (1.0 - p_half)
-    assert (p_three_quarter - p_half) > (1.0 - p_three_quarter)
-
-    # Trajectory starts on first step after start, ends strictly at end, and decelerates
-    start = (1800, 940)
-    end = (800, 440)
-    pts = generate_spline_trajectory(start, end, duration_s=0.30, step_s=0.010)
-    assert len(pts) == 30
-    assert pts[0] != start
-    assert pts[-1] == end
-    # Early step covers strictly more distance than late step
-    first_step_dx = abs(pts[0][0] - start[0])
-    last_step_dx = abs(pts[-1][0] - pts[-2][0])
-    assert first_step_dx > last_step_dx
-
-    # drag_card_to_tile uses ease-out spline and lands cleanly on exact drop point
     geom = ViewportGeometry.from_16_9(1920, 1080)
     store = BattleStateStore()
     store.update_tick(*_make_tick(1, frame=30, running=False, bullet=True))
@@ -908,15 +888,36 @@ def test_cubic_spline_progress_and_trajectory_ease_out(monkeypatch: pytest.Monke
     drop = (tile[0], tile[1] + int(0.02 * geom.content_h))
     middle = (card[0], card[1] - int(0.03 * geom.content_h))
 
+    orig_wait = prim._wait_drag_or_f6
+
+    def _spy_wait(seconds: float, pos: tuple[int, int]) -> bool:
+        waits.append(float(seconds))
+        return orig_wait(seconds, pos)
+
+    prim._wait_drag_or_f6 = _spy_wait  # type: ignore[method-assign]
+
     res = prim.drag_card_to_tile(card, tile)
     assert res == "ok"
     assert prim.deploy_active is False
     assert touch.events[0] == ("down", card[0], card[1])
     assert touch.events[1] == ("move", middle[0], middle[1])
     assert touch.events[-1] == ("up", drop[0], drop[1])
-    spline_moves = [(x, y) for k, x, y in touch.events[2:] if k == "move"]
-    assert len(spline_moves) >= 22
-    assert spline_moves[-1] == drop
-    assert abs(spline_moves[0][0] - middle[0]) > abs(spline_moves[-1][0] - spline_moves[-2][0])
+
+    moves = [(x, y) for k, x, y in touch.events[2:] if k == "move"]
+    expected = [
+        (
+            int(middle[0] + (drop[0] - middle[0]) * i / 10),
+            int(middle[1] + (drop[1] - middle[1]) * i / 10),
+        )
+        for i in range(1, 11)
+    ]
+    assert moves == expected
+    assert moves[-1] == drop
+    # 匀速：每一步的 x 位移相差不超过取整误差 1px
+    step_dx = [moves[0][0] - middle[0]] + [moves[i][0] - moves[i - 1][0] for i in range(1, 10)]
+    assert max(step_dx) - min(step_dx) <= 1
+
+    # 等待顺序：抓卡 0.05 -> 中间点 0.2 -> 10 × 0.02 -> 落点 0.08
+    assert waits == pytest.approx([0.05, 0.2] + [0.02] * 10 + [0.08])
 
 

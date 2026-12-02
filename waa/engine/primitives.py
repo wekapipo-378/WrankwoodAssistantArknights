@@ -14,7 +14,6 @@ Preserves all field-verified invariants from legacy `waa/core/executor.py`:
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -60,12 +59,18 @@ DIRECTION_DX: float = 0.20
 DIRECTION_DY: float = 0.20
 
 # ---- Battle-tested Timing Constants (seconds) ----
+# 部署拖拽与 main（waa/core/executor.py）一致：点卡后等 0.2s，拖到中间等 0.2s，
+# 10 步 × 20ms 匀速拖到落点，落点停 0.08s 再抬手，松手后等 0.2s。
+# （2026-11-09 用户要求把两个 0.4s 都改成 0.2s。）
 DEPLOY_DRAG_STEPS: int = 10
+# 每步 20ms：比游戏帧（16.7ms）略长，保证每个中间点都被处理一次。
+# 12ms 时相邻移动会被合并，落点容易取到中间值。
 DEPLOY_DRAG_STEP: float = 0.02
-CARD_CLICK_WAIT: float = 0.4
-DRAG_MIDDLE_WAIT: float = 0.4
+CARD_CLICK_WAIT: float = 0.2
+DRAG_MIDDLE_WAIT: float = 0.2
 DROP_WAIT: float = 0.2
-DROP_HOLD: float = 0.05
+# 到达落点后、抬手前的停顿：移动和抬起挨太近时，游戏可能按上一个中间点判定落点。
+DROP_HOLD: float = 0.08
 BULLET_STEP_PERIOD: float = 5 * 69905 / (2**21)
 BULLET_PAUSE_SETTLE: float = BULLET_STEP_PERIOD
 PAUSE_LATENCY_MARGIN: float = 0.0
@@ -162,59 +167,6 @@ def clamp_direction_swipe(
     ty = max(safe_top, min(safe_bottom, ey + shift_y))
     return (sx, sy), (tx, ty)
 
-
-def cubic_spline_progress(
-    t: float,
-    *,
-    slope_in: float = 2.0,
-    slope_out: float = 0.0,
-) -> float:
-    """Evaluate unit Hermite cubic spline progress for ``t`` clamped to ``[0, 1]``.
-
-    Uses basis functions ``h10(t) = t^3 - 2t^2 + t``, ``h01(t) = -2t^3 + 3t^2``,
-    ``h11(t) = t^3 - t^2`` so ``f(0)=0, f(1)=1, f'(0)=slope_in, f'(1)=slope_out``.
-    """
-    u = max(0.0, min(1.0, float(t)))
-    u2 = u * u
-    u3 = u2 * u
-    h10 = u3 - 2.0 * u2 + u
-    h01 = -2.0 * u3 + 3.0 * u2
-    h11 = u3 - u2
-    return float(slope_in) * h10 + h01 + float(slope_out) * h11
-
-
-def generate_spline_trajectory(
-    start: tuple[int, int],
-    end: tuple[int, int],
-    *,
-    duration_s: float,
-    step_s: float = 0.010,
-    slope_in: float = 2.0,
-    slope_out: float = 0.0,
-) -> list[tuple[int, int]]:
-    """Generate an ease-out cubic spline move sequence from ``start`` to ``end``.
-
-    The first element is the first movement step after ``start``; the final element
-    is strictly equal to ``(int(end[0]), int(end[1]))``.
-    """
-    sx, sy = int(start[0]), int(start[1])
-    ex, ey = int(end[0]), int(end[1])
-    eff_step = max(1e-4, float(step_s))
-    steps = max(1, int(round(max(0.0, float(duration_s)) / eff_step)))
-    dx = ex - sx
-    dy = ey - sy
-    points: list[tuple[int, int]] = []
-    for i in range(1, steps + 1):
-        if i == steps:
-            points.append((ex, ey))
-        else:
-            prog = cubic_spline_progress(
-                i / steps,
-                slope_in=slope_in,
-                slope_out=slope_out,
-            )
-            points.append((int(round(sx + dx * prog)), int(round(sy + dy * prog))))
-    return points
 
 
 class ActionPrimitives:
@@ -914,19 +866,14 @@ class ActionPrimitives:
             else (card[0], card[1] - int(0.03 * geom.content_h))
         )
 
-        dx = drop[0] - middle[0]
-        dy = drop[1] - middle[1]
-        step_s = 0.010
-        duration_s = max(
-            0.22,
-            min(0.40, math.hypot(dx, dy) / max(1, geom.content_w) * 0.35),
-        )
-        trajectory = generate_spline_trajectory(
-            middle,
-            drop,
-            duration_s=duration_s,
-            step_s=step_s,
-        )
+        # 与 main 一致：中间点 -> 落点匀速 DEPLOY_DRAG_STEPS 步，每步 DEPLOY_DRAG_STEP。
+        trajectory = [
+            (
+                int(middle[0] + (drop[0] - middle[0]) * i / DEPLOY_DRAG_STEPS),
+                int(middle[1] + (drop[1] - middle[1]) * i / DEPLOY_DRAG_STEPS),
+            )
+            for i in range(1, DEPLOY_DRAG_STEPS + 1)
+        ]
 
         self.deploy_active = True
         try:
@@ -943,12 +890,12 @@ class ActionPrimitives:
             for p in trajectory:
                 last = p
                 self.touch.touch_move(*p)
-                if self._wait_drag_or_f6(step_s, p):
+                if self._wait_drag_or_f6(DEPLOY_DRAG_STEP, p):
                     return "f6"
                 if (
                     check_bullet_loss
                     and (time.perf_counter() - t0) >= 0.1
-                    and self.bullet_state() is False
+                    and self.bullet_state() is not True
                 ):
                     try:
                         self.touch.touch_up(*p)
@@ -959,7 +906,7 @@ class ActionPrimitives:
             if (
                 check_bullet_loss
                 and (time.perf_counter() - t0) >= 0.1
-                and self.bullet_state() is False
+                and self.bullet_state() is not True
             ):
                 try:
                     self.touch.touch_up(*last)

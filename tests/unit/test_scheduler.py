@@ -1249,8 +1249,8 @@ def test_select_battlefield_view_always_tries_direct_first_and_primitives_defaul
     monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
     monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
 
-    assert CARD_CLICK_WAIT == pytest.approx(0.4)
-    assert DRAG_MIDDLE_WAIT == pytest.approx(0.4)
+    assert CARD_CLICK_WAIT == pytest.approx(0.2)
+    assert DRAG_MIDDLE_WAIT == pytest.approx(0.2)
 
     doc = AxisDocument(settings=AxisSettings(end_pause=True), actions=[])
     sched, store, _bus, clk, _touch, _inp, prim = _make_wired_scheduler(doc, frame=50)
