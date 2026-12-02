@@ -292,6 +292,19 @@ class ClockPump:
         self._state_store.update_tick(self._state_store.hud(), adjusted)
         return adjusted
 
+    def arm_new_battle(self) -> int:
+        """从编队界面进新的一局：帧号和校准偏移归零，返回归零前的帧号。
+
+        只重置当前时钟对象、不换新的：调度器构造时已经拿住了这个对象。
+        """
+        with self._clock_lock:
+            prev = with_frame_offset(self._clock.snapshot(), self._frame_offset)
+            self._frame_offset = 0
+            self._clock.arm(0)
+            snap = self._clock.snapshot()
+        self._state_store.update_tick(self._state_store.hud(), snap)
+        return int(prev.frame)
+
     def calibrate(
         self,
         frame: int | None = None,

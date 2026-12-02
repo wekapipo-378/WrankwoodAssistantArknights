@@ -676,6 +676,9 @@ class WaaRuntime:
             )
             return False
 
+        prev_frame = self._clock_pump.arm_new_battle()
+        logger.info("编队界面进新的一局：帧号归零（归零前 %d）", prev_frame)
+
         hwnd = self._clock_pump.hwnd
         overall_deadline = time.perf_counter() + max(0.05, float(timeout_s))
         clicks = 0

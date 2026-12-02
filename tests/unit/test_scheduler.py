@@ -1457,6 +1457,47 @@ def test_enter_battle_from_squad_aborts_on_main_menu_focus_fail_and_timeout(
     finally:
         rt3.shutdown()
 
+    # Case 4: 从编队界面进新的一局，点击之前帧号和校准偏移都要归零（不继承上一把）
+    for mode in ("cost_bar", "logic_icon", "hybrid"):
+        rt4, sched4, prim4, inp4 = _build_rt(_StubStageDetector([(0.86, 0.78)]))
+        try:
+            pump = rt4.clock_pump
+            pump.switch_clock(mode, preserve_frame=False, arm_frame=3000)
+            pump.calibrate(offset=7)
+            clock_obj = pump.clock
+            assert rt4.state_store.clock().frame == 3007
+            frames_at_click: list[int] = []
+            orig_click = prim4.click_start_operation
+
+            def _spy_click(
+                ratio: tuple[float, float],
+                _rt: WaaRuntime = rt4,
+                _frames: list[int] = frames_at_click,
+                _orig: Any = orig_click,
+            ) -> tuple[int, int]:
+                _frames.append(_rt.state_store.clock().frame)
+                return _orig(ratio)
+
+            prim4.click_start_operation = _spy_click  # type: ignore[method-assign]
+            rt4._enter_battle_from_squad(
+                sched4, prim4, max_clicks=1, timeout_s=0.06, click_wait_s=0.01
+            )
+            assert frames_at_click == [0], mode
+            assert pump.frame_offset == 0
+            assert pump.clock is clock_obj  # 调度器拿着这个对象，不能换新的
+            assert pump.clock.snapshot().frame == 0
+        finally:
+            rt4.shutdown()
+
+    # Case 5: 不在编队界面（没找到按钮）时不动帧号
+    rt5, sched5, prim5, _inp5 = _build_rt(_StubStageDetector([None]))
+    try:
+        rt5.clock_pump.switch_clock("cost_bar", preserve_frame=False, arm_frame=3000)
+        assert rt5._enter_battle_from_squad(sched5, prim5) is False
+        assert rt5.state_store.clock().frame == 3000
+    finally:
+        rt5.shutdown()
+
 
 def test_observe_mode_f5_pause_on_mark_taps_pause(tmp_path: Any) -> None:
     bus = CaptureBus(hwnd=0)
