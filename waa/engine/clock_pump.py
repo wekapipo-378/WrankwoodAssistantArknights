@@ -8,14 +8,14 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 
 from waa.clock import RESET_AFTER_OUT_OF_BATTLE_S, EntryPause, FrameClock, create_clock
 from waa.domain.axis import AxisDocument, ClockMode, EntryPauseConfig
 from waa.domain.geometry import ViewportGeometry
-from waa.domain.state import ClockSnapshot, FramePacket, RoiTick
+from waa.domain.state import ClockSnapshot, FramePacket, HudSnapshot, RoiTick
 from waa.perception import HudDetector, OcrService, StageDetector
 from waa.platform import CaptureBus, find_game_window
 
@@ -29,6 +29,10 @@ WINDOW_POLL_INTERVAL_S: float = 1.5
 STAGE_POLL_INTERVAL_S: float = 0.5
 OCR_POLL_INTERVAL_S: float = 0.4
 VALID_CLOCK_MODES: tuple[ClockMode, ...] = ("cost_bar", "logic_icon", "hybrid")
+
+
+# none=没在等（战斗中启动/手填起始帧）；waiting=等开局帧；started=已看到；missed=超时没看到
+BattleStartState = Literal["none", "waiting", "started", "missed"]
 
 
 def with_frame_offset(snap: ClockSnapshot, offset: int) -> ClockSnapshot:
@@ -96,6 +100,9 @@ class ClockPump:
         self._frame_offset: int = 0
         self._entry_pause: EntryPause | None = None
         self._last_speed_white: bool = False
+        # 从编队进新局后，用开局暂停同一套判据等开局帧 S（不按键）
+        self._start_watch: EntryPause | None = None
+        self._battle_start_state: BattleStartState = "none"
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -147,6 +154,11 @@ class ClockPump:
     @property
     def last_speed_white(self) -> bool:
         return self._last_speed_white
+
+    @property
+    def battle_start_state(self) -> BattleStartState:
+        with self._clock_lock:
+            return self._battle_start_state
 
     def clock_snapshot(self) -> ClockSnapshot:
         with self._clock_lock:
@@ -293,7 +305,7 @@ class ClockPump:
         return adjusted
 
     def arm_new_battle(self) -> int:
-        """从编队界面进新的一局：帧号和校准偏移归零，返回归零前的帧号。
+        """从编队界面进新的一局：帧号和校准偏移归零，开始等开局帧，返回归零前的帧号。
 
         只重置当前时钟对象、不换新的：调度器构造时已经拿住了这个对象。
         """
@@ -301,9 +313,34 @@ class ClockPump:
             prev = with_frame_offset(self._clock.snapshot(), self._frame_offset)
             self._frame_offset = 0
             self._clock.arm(0)
+            self._start_watch = EntryPause(trigger="speed")
+            self._battle_start_state = "waiting"
             snap = self._clock.snapshot()
         self._state_store.update_tick(self._state_store.hud(), snap)
         return int(prev.frame)
+
+    def cancel_battle_start(self) -> None:
+        """一次运行结束：不再等开局帧。"""
+        with self._clock_lock:
+            self._start_watch = None
+            self._battle_start_state = "none"
+
+    def _watch_battle_start(self, tick: RoiTick, hud: HudSnapshot) -> str | None:
+        """等开局帧（调用方持有 ``_clock_lock``）。看到 / 超时的那一帧返回事件名。"""
+        watch = self._start_watch
+        if watch is None:
+            return None
+        ev = watch.on_tick(tick, hud)
+        if watch.pressed:
+            self._start_watch = None
+            self._battle_start_state = "started"
+            self._clock.start_battle()
+            return "battle_start"
+        if ev is not None:
+            self._start_watch = None
+            self._battle_start_state = "missed"
+            return "battle_start_missed"
+        return None
 
     def calibrate(
         self,
@@ -446,7 +483,15 @@ class ClockPump:
                 )
 
         with self._clock_lock:
+            start_event = self._watch_battle_start(tick, hud)
             clk = with_frame_offset(self._clock.on_tick(tick, hud), self._frame_offset)
+            if self._battle_start_state in ("waiting", "missed"):
+                # 淡入期游戏还没跑，费用条位置读到的都是干扰：一律算第 0 帧
+                clk = replace(clk, frame=0, uncertainty=0, phase=None, warn="")
+        if start_event is not None:
+            sample_ts = tick.timespan_s if tick.timespan_s > 0.0 else tick.mono_s
+            logger.info("%s：sample_ts=%.4f", start_event, sample_ts)
+            self._event_bus.publish(start_event, sample_ts=sample_ts)
         if bus is not None:
             bus.set_in_battle(clk.in_battle)
         self._state_store.update_tick(hud, clk)

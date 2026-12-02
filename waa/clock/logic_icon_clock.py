@@ -203,6 +203,10 @@ class LogicIconClock:
                 self._cond.wait(timeout=remaining)
             return self._snapshot
 
+    def start_battle(self) -> None:
+        """看到开局帧 S：从第 0 帧起积分。"""
+        self.arm(0)
+
     def arm(self, frame: int = 0) -> None:
         """Explicitly arm the clock at ``frame`` and start integrating subsequent ticks."""
         with self._cond:

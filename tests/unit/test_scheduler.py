@@ -1637,6 +1637,118 @@ def test_clock_pump_entry_pause_async_and_precision_timer_and_uncertainty() -> N
     pump.stop()
 
 
+def test_battle_start_resets_junk_frames_and_missed_start_aborts(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """淡入期费用条干扰不算帧；看到开局帧才从 0 数；没看到就停下、不执行轴。"""
+    monkeypatch.setattr("waa.logging_setup.app_root", lambda: str(tmp_path))
+    from test_clocks import make_bar_strip, make_sign_roi, simulate_fp24_frames
+
+    from waa.io import RunRecorder
+
+    geom = ViewportGeometry.from_16_9(1920, 1080)
+    sign = make_sign_roi(negative=False)
+    # 2026-12-02 实机 clock.csv 的淡入宽度：接近满条 -> 6 -> 0
+    junk = [0] * 4 + [141, 143, 141, 142, 139, 141, 140, 141, 142, 143, 143, 6, 5, 0, 0, 0]
+    real = simulate_fp24_frames([(40, 100.0, False)])
+
+    class _StubHud:
+        running_val: bool | None = None
+
+        def detect_tick(self, tick: RoiTick, *, start_screen: bool = False) -> HudSnapshot:
+            r = self.running_val
+            return HudSnapshot(tick.seq, tick.timespan_s, r, r is not None, 1.0, False, r is not None)
+
+    def _make() -> tuple[WaaRuntime, AxisScheduler, _StubHud]:
+        rt = WaaRuntime(
+            axes_dir=str(tmp_path / "axes"),
+            capture_bus=CaptureBus(hwnd=0),
+            touch=FakeTouch(),
+            enable_hotkeys=False,
+            auto_discover_window=False,
+            auto_update_resources=False,
+        )
+        hud = _StubHud()
+        rt.clock_pump._hud_detector = hud  # type: ignore[assignment]
+        doc = AxisDocument(actions=[])
+        prim = ActionPrimitives(
+            touch=FakeTouch(),
+            input_win32=FakeInputWin32(),
+            state_store=rt.state_store,
+            geometry=geom,
+        )
+        sched = AxisScheduler(
+            doc=doc,
+            state_store=rt.state_store,
+            event_bus=rt.event_bus,
+            clock=rt.clock_pump.clock,
+            primitives=prim,
+            verifier=ActionVerifier(),
+        )
+        return rt, sched, hud
+
+    def _feed(rt: WaaRuntime, seq: int, t: float, w: int, cap: bool, peak: int) -> None:
+        rt.clock_pump._process_tick(
+            RoiTick(
+                seq, t, t, geom, None, None, make_bar_strip(w, cap_bright=cap), sign,
+                speed_white=peak >= 245, speed_peak=peak,
+            )
+        )
+
+    for mode in ("cost_bar", "logic_icon", "hybrid"):
+        rt, sched, hud = _make()
+        try:
+            pump = rt.clock_pump
+            pump.switch_clock(mode, preserve_frame=False, arm_frame=0)
+            pump.arm_new_battle()
+            assert pump.battle_start_state == "waiting"
+            seq, t = 1, 1.0
+            _feed(rt, seq, t, 0, False, 120)  # 编队 / 加载：认不出暂停键
+            hud.running_val = True
+            for w in junk:
+                seq, t = seq + 1, t + 1 / 30
+                _feed(rt, seq, t, w, False, 150)
+                assert rt.state_store.clock().frame == 0, mode
+            assert rt.state_store.clock().in_battle is True
+            for w, cap, _neg in real:
+                seq, t = seq + 1, t + 1 / 30
+                _feed(rt, seq, t, w, cap, 255)
+            assert pump.battle_start_state == "started"
+            assert rt.state_store.clock().frame == len(real) - 1, mode
+            assert pump.clock.snapshot().frame == len(real) - 1, mode
+            assert rt._wait_battle_start(sched) is True
+        finally:
+            rt.shutdown()
+
+    # A 之后 3 秒没看到开局帧 -> 停下报错，scheduler.run 一次都不调用
+    rt, sched, hud = _make()
+    try:
+        rt.clock_pump.arm_new_battle()
+        _feed(rt, 1, 1.0, 0, False, 255)
+        hud.running_val = True
+        for i in range(120):
+            _feed(rt, i + 2, 1.0 + (i + 1) / 30, 0, False, 255)
+        assert rt.clock_pump.battle_start_state == "missed"
+        ran: list[int] = []
+        sched.run = lambda **_kw: ran.append(1) or {}  # type: ignore[method-assign,return-value]
+        rec = RunRecorder(run_dir=str(tmp_path / "rec_missed"))
+        rt._run_worker(sched, sched.primitives, sched.doc, None, rec, lambda: None)
+        assert ran == []
+        assert "开局帧" in rt.state_store.snapshot().error
+        # 这次运行结束后不再影响后续观测
+        assert rt.clock_pump.battle_start_state == "none"
+    finally:
+        rt.shutdown()
+
+    # 战斗中启动（没经过编队）不等开局帧
+    rt, sched, _hud = _make()
+    try:
+        assert rt.clock_pump.battle_start_state == "none"
+        assert rt._wait_battle_start(sched) is True
+    finally:
+        rt.shutdown()
+
+
 def test_run_worker_waits_for_entry_pause_and_writes_session_log(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -148,6 +148,11 @@ class HybridClock:
             )
             self._cond.notify_all()
 
+    def start_battle(self) -> None:
+        """看到开局帧 S：从第 0 帧、相位 0 起数。"""
+        self.arm(0)
+        self.cost_clock.start_battle()
+
     def resync(self) -> None:
         self.cost_clock.resync()
         self.logic_clock.resync()

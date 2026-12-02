@@ -432,6 +432,18 @@ class CostBarClock:
             )
             self._cond.notify_all()
 
+    def start_battle(self) -> None:
+        """看到开局帧 S：从第 0 帧、相位 0 起数。
+
+        不走起锚：起锚只定相位、不加帧号，S 那一帧若已读到 1/30 就会少算 1 帧。
+        """
+        self.arm(0)  # arm 自己会拿锁（不可重入），不能放进 with 里
+        with self._cond:
+            # 淡入干扰可能已把回费自动认错（如 100% 认成 50%），恢复成轴里填的
+            self._set_rate_override_locked(None)
+            if self._speed > 0:
+                self._need_anchor = False
+
     def resync(self) -> None:
         with self._cond:
             self._need_anchor = True

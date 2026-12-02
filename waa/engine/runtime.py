@@ -568,6 +568,9 @@ class WaaRuntime:
                 if scheduler.stop_event.is_set():
                     return
 
+                if not self._wait_battle_start(scheduler):
+                    return
+
                 if doc.settings.default_2x:
                     primitives.ensure_speed(2)
                 if doc.settings.start_pause:
@@ -594,6 +597,7 @@ class WaaRuntime:
             self._state_store.set_phase("异常停止")
         finally:
             self._clock_pump.set_entry_pause(None)
+            self._clock_pump.cancel_battle_start()
             for fn in (unsub, recorder.close):
                 try:
                     fn()
@@ -618,6 +622,29 @@ class WaaRuntime:
                 stop_session_log()
             except Exception:
                 logger.debug("stop_session_log failed", exc_info=True)
+
+    def _wait_battle_start(self, scheduler: AxisScheduler, *, timeout_s: float = 4.0) -> bool:
+        """从编队进新局：等到开局帧才允许执行轴；没等到就停下报错（帧号不可信）。"""
+        pump = self._clock_pump
+        if pump.battle_start_state == "waiting":
+            self._state_store.set_phase("等待开局帧")
+        deadline = time.perf_counter() + timeout_s
+        while (
+            pump.battle_start_state == "waiting"
+            and time.perf_counter() < deadline
+            and not scheduler.stop_event.is_set()
+        ):
+            hybrid_sleep(0.005)
+        if scheduler.stop_event.is_set():
+            return False
+        if pump.battle_start_state in ("none", "started"):
+            return True
+        msg = "没看到开局帧（倍速键跳亮），帧号不可信，已停止，没有执行任何动作"
+        logger.error(msg)
+        self._state_store.set_error(msg)
+        self._state_store.set_phase("没看到开局帧")
+        self._event_bus.publish("run_aborted", reason="battle_start_missed", message=msg)
+        return False
 
     def _save_no_hud_screenshot(self) -> str | None:
         pkt = self._clock_pump.latest_packet()

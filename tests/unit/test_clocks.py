@@ -602,6 +602,27 @@ def test_cost_bar_clock_wait_settled_threaded():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("first_phase", [0, 1])
+@pytest.mark.parametrize("make", [CostBarClock, HybridClock])
+def test_start_battle_counts_from_bar_phase(make, first_phase: int):
+    """开局帧起数后，帧号必须和费用条的 n/30 一致（S 那一帧已是 1/30 也不能少算）。"""
+    states = simulate_fp24_frames([(60, 100.0, False)])
+    clock = make(rate_percent=100.0, require_hud=True)
+    sign_pos = make_sign_roi(negative=False)
+    clock.start_battle()
+    frames = []
+    for i, frame in enumerate(range(first_phase, 60)):
+        w, cap, _neg = states[frame]
+        t = 1.0 + i / 30.0
+        snap = clock.on_tick(
+            make_tick(i + 1, t, bar_strip=make_bar_strip(w, cap_bright=cap), sign_roi=sign_pos),
+            make_hud(i + 1, t, running=True, speed_m=1.0),
+        )
+        assert snap.in_battle and snap.armed
+        frames.append(snap.frame)
+    assert frames == list(range(first_phase, 60))
+
+
 def test_hybrid_clock_occlusion_fallback_and_seamless_recovery():
     """Master bar -> occluded 2.0s (seamless logic fallback) -> bar returns (master re-acquires)."""
     # Full ground-truth 100% DP bar sequence for 120 frames (4.0s @ 1X)

@@ -30,6 +30,10 @@ class FrameClock(Protocol):
         """Arm the clock to begin counting from ``frame``."""
         ...
 
+    def start_battle(self) -> None:
+        """看到开局帧 S：这一刻就是第 0 帧，费用条相位也从 0 起算。"""
+        ...
+
     def resync(self) -> None:
         """Re-anchor internal phase/timing while preserving the current frame."""
         ...
