@@ -500,7 +500,9 @@ class WaaRuntime:
             advance_blind_fn=self._clock_pump.advance_blind,
             frame_offset_fn=lambda: self._clock_pump.frame_offset,
         )
-        self._clock_pump.set_entry_pause(doc.settings.entry_pause, on_pause=primitives.tap_space)
+        self._clock_pump.set_entry_pause(
+            doc.settings.entry_pause, on_pause=primitives.tap_entry_pause
+        )
         self._clock_pump.set_clock_tick_callback(
             lambda clk: None if recorder.closed else recorder.record_clock_row(clk)
         )

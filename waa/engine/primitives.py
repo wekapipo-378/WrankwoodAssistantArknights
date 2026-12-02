@@ -430,6 +430,18 @@ class ActionPrimitives:
         self.paused = True
         self._paused_at = time.monotonic()
 
+    def tap_entry_pause(self) -> None:
+        """开局暂停专用：按一次 Esc、按住 50ms，不确认、不补按（同 main 的 quick_pause）。
+
+        进图期游戏只有 20~30fps，8ms 的按键会整个落在两帧之间被吞。
+        按键时刻用 perf_counter，和 clock.csv 的 sample_ts 是同一个时钟，可直接相减。
+        """
+        t_down = time.perf_counter()
+        self._press_vk(VK_ESCAPE, hold_s=0.05)
+        self.paused = True
+        self._paused_at = time.monotonic()
+        logger.info("开局暂停按键：Esc 按住 50ms，key_down=%.4f", t_down)
+
     def _click_pause(self) -> None:
         if self.pause_method == "esc":
             self.tap_esc()

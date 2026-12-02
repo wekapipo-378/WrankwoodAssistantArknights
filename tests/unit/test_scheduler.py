@@ -36,6 +36,7 @@ from waa.engine.primitives import (
     DRAG_MIDDLE_WAIT,
     RETREAT_KEY,
     SKILL_KEY,
+    VK_ESCAPE,
     VK_SPACE,
 )
 from waa.engine.scheduler import build_rate_events, rebuild_deployed_stack, trim_rate_events
@@ -1275,6 +1276,15 @@ def test_select_battlefield_view_always_tries_direct_first_and_primitives_defaul
     prim.tap_space()
     assert sleep_args and sleep_args[0] == pytest.approx(0.008)
     assert VK_SPACE in _inp.keys_down
+
+    # 开局暂停：Esc 只按一次、按住 50ms，并记下已暂停
+    sleep_args.clear()
+    _inp.keys_down.clear()
+    prim.paused = False
+    prim.tap_entry_pause()
+    assert _inp.keys_down == [VK_ESCAPE]
+    assert sleep_args == [pytest.approx(0.05)]
+    assert prim.paused is True
 
     # send_action_key default retries=4 when bullet stays True
     clk.set_state(bullet=True, running=False, store=store)
