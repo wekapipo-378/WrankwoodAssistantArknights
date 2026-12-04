@@ -1,8 +1,9 @@
-"""自动重进的验收工具，会真的点游戏，最多 2 下。要管理员，启动时输入 yes。按 F8 立刻停。
+"""自动重进的验收工具，会真的点游戏，最多 2 下（`--start` 1 下）。要管理员，启动时输入 yes。按 F8 立刻停。
 
 ``nav_click.py 1-7``（步骤 3）：自己打一把演习，打完它点掉失败页和失败的结算页，认到地图就停；
 成功（没扣血打赢）一下都不点。
 ``nav_click.py 1-7 --enter``（步骤 4）：停在地图上，它点目标关、核对详情、点演习，到编队就停。
+``nav_click.py 1-7 --start``（步骤 5）：停在蓝色演习编队，它点 1 下开始行动，认到战斗就停。
 日志和截图存到 ``out/nav_runs/click_<时间>/``（不进 git）。
 """
 
@@ -38,7 +39,7 @@ from waa.engine.nav_policy import (  # noqa: E402
     missing_glyph_text,
     resolve_target,
 )
-from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult  # noqa: E402
+from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult, StartBattle  # noqa: E402
 from waa.perception import OcrService  # noqa: E402
 from waa.perception.nav_detector import NavDetector, OcrLines  # noqa: E402
 from waa.platform import (  # noqa: E402
@@ -180,7 +181,7 @@ class Recorder:
 
 
 def run_live(
-    nav: LeaveBattle | EnterStage,
+    nav: LeaveBattle | EnterStage | StartBattle,
     detector: NavDetector,
     rec: Recorder,
     bus: CaptureBus,
@@ -217,7 +218,9 @@ def main(
     parser = argparse.ArgumentParser(description="自动重进验收工具（会真的点游戏）")
     parser.add_argument("code", nargs="?", default="1-7", help="目标关，如 1-7")
     parser.add_argument("--levels", type=Path, default=Path(LEVELS_PATH), help="levels.json 位置")
-    parser.add_argument("--enter", action="store_true", help="步骤 4：从地图走到编队页")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--enter", action="store_true", help="步骤 4：从地图走到编队页")
+    which.add_argument("--start", action="store_true", help="步骤 5：编队页点开始行动")
     args = parser.parse_args(argv)
     try:
         target = resolve_target(load_levels(args.levels), args.code)
@@ -232,11 +235,18 @@ def main(
     if not admin():
         print("没有管理员权限，点了游戏也不会有反应，已退出")
         return 1
-    what = (
-        f"点地图上的 {target.code} 1 下、演习 1 下，到编队就停，不会点开始行动"
-        if args.enter
-        else "失败页 1 下、失败的结算页 1 下，认到地图就停"
-    )
+    if args.enter:
+        flow: type[LeaveBattle] | type[EnterStage] | type[StartBattle] = EnterStage
+        what = f"点地图上的 {target.code} 1 下、演习 1 下，到编队就停，不会点开始行动"
+        todo = f"停在能看到 {target.code} 的地图上"
+    elif args.start:
+        flow = StartBattle
+        what = "点蓝色演习编队的开始行动 1 下，认到战斗就停（不核对是哪一关）"
+        todo = f"停在 {target.code} 的蓝色演习编队页"
+    else:
+        flow = LeaveBattle
+        what = "失败页 1 下、失败的结算页 1 下，认到地图就停"
+        todo = f"打一把 {target.code} 演习"
     print(f"这个工具会真的点游戏：{what}。")
     if ask("确定就输入 yes 回车：").strip().lower() != "yes":
         print("没有输入 yes，已退出，什么都没点")
@@ -259,11 +269,9 @@ def main(
     service = OcrService() if args.enter else None
     try:
         bus.start()
-        rec.write("start", {"code": target.code, "enter": args.enter})
-        todo = f"停在能看到 {target.code} 的地图上" if args.enter else f"打一把 {target.code} 演习"
+        rec.write("start", {"code": target.code, "flow": flow.__name__})
         print(f"开始：{todo}，之后别碰鼠标。按 {STOP_HOTKEY} 立刻停")
         print(f"日志：{rec.run_dir}")
-        flow = EnterStage if args.enter else LeaveBattle
         nav = flow(target, WinHands(hwnd, stop), on_event=rec.event)
         ocr = None if service is None else ocr_lines(service)
         result = run_live(nav, detector, rec, bus, stop, ocr)

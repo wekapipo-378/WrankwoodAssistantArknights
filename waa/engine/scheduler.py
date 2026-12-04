@@ -1384,7 +1384,6 @@ class AxisScheduler:
         self._max_frame_seen = initial_cur
         self._battle_seen = bool(self._clock_snap().in_battle)
         self._prev_ok = True
-        self.stop_event.clear()
 
         rebuilt = rebuild_deployed_stack(
             self.doc.actions,

@@ -12,8 +12,8 @@ import pytest
 
 import tools.nav_click as nc
 import waa.engine.stage_nav as sn
-from waa.engine.nav_policy import BLANK_POINT, Target
-from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult
+from waa.engine.nav_policy import BLANK_POINT, SQUAD_START_POINT, Target
+from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult, StartBattle
 from waa.perception import OcrService
 from waa.perception.nav_detector import DetailInfo, MapNode, NavDetector, NavPage
 
@@ -55,7 +55,9 @@ class _Hands:
 
 
 class _Run:
-    def __init__(self, flow: type[LeaveBattle] | type[EnterStage] = LeaveBattle) -> None:
+    def __init__(
+        self, flow: type[LeaveBattle] | type[EnterStage] | type[StartBattle] = LeaveBattle
+    ) -> None:
         self.hands = _Hands()
         self.events: list[str] = []
         self.nav = flow(T, self.hands, on_event=lambda n, _d: self.events.append(n))
@@ -204,6 +206,7 @@ def test_mouse_parked_by_program_does_not_count_as_user():
 def test_only_the_two_blank_clicks_are_allowed():
     assert LeaveBattle.allowed == ("失败页点空白", "结算页点空白")
     assert EnterStage.allowed == ("点目标关", "点演习")
+    assert StartBattle.allowed == ("编队点开始行动",)
 
 
 def test_flow_has_no_real_input():
@@ -335,6 +338,127 @@ def test_moving_mouse_is_logged_before_the_click():
     assert r.hands.clicks == [NODE] and r.events[-1] != "mouse_wait"
 
 
+# ---- 开始：编队 → 战斗 -----------------------------------------------------
+
+FIXED = NavPage("unknown", blocker="fixed_squad")  # 代理编队，或者正在提交
+
+
+def _start() -> _Run:
+    return _Run(StartBattle)
+
+
+def _started() -> _Run:
+    return _start().play(SQUAD, 2.4)
+
+
+def test_start_clicks_once_and_stops_in_battle():
+    r = _started().play(FIXED, 1.5).play(BLIND, 3).play(CLEAN, 0.9)
+    assert r.hands.clicks == [SQUAD_START_POINT]
+    assert r.result is not None and r.result.ok and r.code() == "in_battle"
+
+
+def test_start_one_glimpse_of_battle_is_not_enough():
+    r = _started().play(BLIND, 1.5).play(CLEAN, 0.3).play(BLIND, 0.3).play(CLEAN, 0.3)
+    assert r.result is None
+
+
+@pytest.mark.parametrize("mode", ["normal", "raid", None])
+def test_start_never_clicks_wrong_squad(mode):
+    r = _start().play(NavPage("squad", squad_mode=mode), 4)
+    assert r.result is None  # 还没到 5 秒
+    r.play(NavPage("squad", squad_mode=mode), 4)
+    assert r.hands.clicks == [] and r.code() == "refused" and "不是演习" in r.result.message
+
+
+@pytest.mark.parametrize("page", [BLIND, FIXED])
+def test_start_waits_on_unknown_pages(page):
+    r = _start().play(page, 60)
+    assert r.result is None and r.hands.clicks == []
+
+
+@pytest.mark.parametrize(
+    ("page", "code"),
+    [
+        (MAP, "unexpected_page"),
+        (DETAIL, "unexpected_page"),
+        (FAILED, "unexpected_page"),
+        (SETTLE, "unexpected_page"),
+        (CLEAN, "unexpected_battle"),
+    ],
+)
+def test_start_stops_on_other_pages(page, code):
+    r = _start().play(page, 8)
+    assert r.hands.clicks == [] and r.code() == code
+    r = _started().play(BLIND, 1.5).play(page, 8)
+    assert r.hands.clicks == [SQUAD_START_POINT]
+    assert r.code() == ("in_battle" if page is CLEAN else code)
+
+
+def test_start_short_wrong_color_restarts_the_dwell():
+    r = _start()
+    for _ in range(5):
+        r.play(SQUAD, 0.9).play(NavPage("squad", squad_mode=None), 0.6)
+    assert r.hands.clicks == [] and r.result is None
+
+
+def test_start_no_reaction_and_timeout_do_not_click_again():
+    r = _started().play(SQUAD, 7)
+    assert r.result is None  # 没到 8 秒
+    r.play(SQUAD, 30)
+    assert r.hands.clicks == [SQUAD_START_POINT] and r.code() == "no_reaction"
+    r = _started().play(BLIND, 60)
+    assert r.hands.clicks == [SQUAD_START_POINT] and r.code() == "next_page_timeout"
+
+
+def test_start_back_on_squad_is_not_clicked_again():
+    r = _started().play(FIXED, 1.5).play(SQUAD, 3)
+    assert r.hands.clicks == [SQUAD_START_POINT] and r.code() == "again"
+
+
+def test_start_moving_mouse_holds_the_click_then_stops_after_it():
+    r = _start()
+    for i in range(20):
+        r.hands.pos = (700 + 10 * i, 500)
+        r.play(SQUAD, 0.3)
+    assert r.hands.clicks == [] and r.result is None
+    r.play(SQUAD, 1.5)
+    assert r.hands.clicks == [SQUAD_START_POINT]
+    r.hands.pos = (400, 400)
+    r.play(BLIND, 0.3)
+    assert r.code() == "user_mouse"
+
+
+def test_start_losing_foreground_stops_before_and_after_the_click():
+    r = _start()
+    r.hands.blocked = "游戏不在前台"
+    r.play(SQUAD, 5)
+    assert r.hands.clicks == [] and r.code() == "not_ready"
+    r = _started()
+    r.hands.blocked = "游戏不在前台"
+    r.play(BLIND, 0.3)
+    assert r.hands.clicks == [SQUAD_START_POINT] and r.code() == "not_ready"
+    assert "已经点了" in r.result.message
+
+
+def test_start_before_click_runs_once_right_before_the_click():
+    hands, seen = _Hands(), []
+    r = _start()
+    r.hands = hands
+    r.nav = StartBattle(T, hands, before_click=lambda: seen.append(list(hands.clicks)))
+    r.play(SQUAD, 0.9)
+    assert seen == []
+    r.play(SQUAD, 3)
+    assert seen == [[]] and hands.clicks == [SQUAD_START_POINT]
+
+
+def test_start_before_click_can_refuse():
+    r = _start()
+    r.nav = StartBattle(T, r.hands, before_click=lambda: "开局暂停没挂上")
+    r.play(SQUAD, 5)
+    assert r.hands.clicks == [] and r.nav.clicked == [] and r.code() == "not_ready"
+    assert "开局暂停没挂上" in r.result.message
+
+
 # ---- 录像：假鼠标走一遍 ---------------------------------------------------
 
 
@@ -386,6 +510,35 @@ def test_enter_on_recording():
     cap.release()
     service.close()
     assert (r.nav.clicked, r.code()) == (["点目标关", "点演习"], "on_squad")
+
+
+# V1 23.6 秒用户自己点了开始，28 秒进战斗
+@pytest.mark.parametrize(
+    ("video", "start", "end", "clicked", "code"),
+    [
+        ("V1.mp4", 22.0, 32.0, ["编队点开始行动"], "in_battle"),
+        ("V1.mp4", 20.6, 22.0, [], "unexpected_page"),
+        ("V1.mp4", 23.7, 27.5, [], None),
+        ("R4.mp4", 25.0, 40.0, [], None),
+    ],
+)
+def test_start_on_recording(video, start, end, clicked, code):
+    # 点之前每 0.1 秒一帧当 0.3 秒喂（用户走得快），点之后按原速
+    path = SHOTS / video
+    if not path.is_file():
+        pytest.skip(f"没有录像 {video}")
+    det, r = NavDetector(), _start()
+    cap = cv2.VideoCapture(str(path))
+    sec = start
+    while sec < end and r.result is None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * 60))
+        ok, frame = cap.read()
+        assert ok
+        r.play(det.detect(frame), 0.3)
+        sec += 0.3 if r.nav.clicked else 0.1
+    cap.release()
+    assert len(r.nav.clicked) == len(r.hands.clicks)
+    assert (r.nav.clicked, r.code()) == (clicked, code)
 
 
 # ---- 验收工具 -------------------------------------------------------------
@@ -459,6 +612,20 @@ def test_main_enter_refuses_missing_glyphs(tmp_path, monkeypatch, capsys):
     argv = ["4-8", "--enter", "--levels", str(path)]
     assert nc.main(argv, ask=lambda _p: "yes", admin=lambda: True) == 1
     assert "缺字模" in capsys.readouterr().out
+
+
+def test_main_enter_and_start_cannot_be_combined(levels, monkeypatch):
+    monkeypatch.setattr(nc, "find_game_window", lambda: pytest.fail("不该找游戏"))
+    argv = ["1-7", "--enter", "--start", "--levels", str(levels)]
+    with pytest.raises(SystemExit):
+        nc.main(argv, ask=lambda _p: "yes", admin=lambda: True)
+
+
+def test_main_start_says_what_it_will_click(levels, monkeypatch, capsys):
+    monkeypatch.setattr(nc, "find_game_window", lambda: pytest.fail("不该找游戏"))
+    argv = ["1-7", "--start", "--levels", str(levels)]
+    assert nc.main(argv, ask=lambda _p: "", admin=lambda: True) == 1
+    assert "开始行动 1 下" in capsys.readouterr().out
 
 
 def test_recorder_saves_before_and_after_click(tmp_path, monkeypatch):

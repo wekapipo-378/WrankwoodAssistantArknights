@@ -1457,7 +1457,12 @@ def test_enter_battle_from_squad_aborts_on_main_menu_focus_fail_and_timeout(
     finally:
         rt3.shutdown()
 
-    # Case 4: 从编队界面进新的一局，点击之前帧号和校准偏移都要归零（不继承上一把）
+    # Case 4: 从编队界面进新的一局，点击之前帧号、校准偏移归零，部署列表清空（不继承上一把）
+    logs: list[str] = []
+    monkeypatch.setattr(
+        "waa.engine.runtime.logger.info", lambda msg, *args: logs.append(msg % args)
+    )
+    stale = [DeployedUnit(unit="桃金娘", pos="B2"), DeployedUnit(unit="克洛丝", pos="C3")]
     for mode in ("cost_bar", "logic_icon", "hybrid"):
         rt4, sched4, prim4, inp4 = _build_rt(_StubStageDetector([(0.86, 0.78)]))
         try:
@@ -1466,16 +1471,21 @@ def test_enter_battle_from_squad_aborts_on_main_menu_focus_fail_and_timeout(
             pump.calibrate(offset=7)
             clock_obj = pump.clock
             assert rt4.state_store.clock().frame == 3007
+            rt4.state_store.set_deployed(stale)
+            logs.clear()
             frames_at_click: list[int] = []
+            deployed_at_click: list[tuple[DeployedUnit, ...]] = []
             orig_click = prim4.click_start_operation
 
             def _spy_click(
                 ratio: tuple[float, float],
                 _rt: WaaRuntime = rt4,
                 _frames: list[int] = frames_at_click,
+                _deployed: list[tuple[DeployedUnit, ...]] = deployed_at_click,
                 _orig: Any = orig_click,
             ) -> tuple[int, int]:
                 _frames.append(_rt.state_store.clock().frame)
+                _deployed.append(_rt.state_store.deployed())
                 return _orig(ratio)
 
             prim4.click_start_operation = _spy_click  # type: ignore[method-assign]
@@ -1483,20 +1493,38 @@ def test_enter_battle_from_squad_aborts_on_main_menu_focus_fail_and_timeout(
                 sched4, prim4, max_clicks=1, timeout_s=0.06, click_wait_s=0.01
             )
             assert frames_at_click == [0], mode
+            assert deployed_at_click == [()], mode
+            assert logs.count("清空上一把的部署列表（2 个）") == 1, logs
             assert pump.frame_offset == 0
             assert pump.clock is clock_obj  # 调度器拿着这个对象，不能换新的
             assert pump.clock.snapshot().frame == 0
         finally:
             rt4.shutdown()
 
-    # Case 5: 不在编队界面（没找到按钮）时不动帧号
+    # Case 5: 不在编队界面（没找到按钮）时不动帧号、不清部署列表
     rt5, sched5, prim5, _inp5 = _build_rt(_StubStageDetector([None]))
     try:
         rt5.clock_pump.switch_clock("cost_bar", preserve_frame=False, arm_frame=3000)
+        rt5.state_store.set_deployed(stale)
         assert rt5._enter_battle_from_squad(sched5, prim5) is False
         assert rt5.state_store.clock().frame == 3000
+        assert list(rt5.state_store.deployed()) == stale
     finally:
         rt5.shutdown()
+
+    # Case 6: 已经在战斗中启动时不清（场上的人还在）
+    rt6, sched6, prim6, inp6 = _build_rt(_StubStageDetector([(0.86, 0.78)]))
+    try:
+        rt6.state_store.update_tick(
+            HudSnapshot(1, 1.0, True, True, 1.0, False, True),
+            ClockSnapshot(1, 1.0, frame=500, in_battle=True, armed=True, running=True),
+        )
+        rt6.state_store.set_deployed(stale)
+        assert rt6._enter_battle_from_squad(sched6, prim6) is True
+        assert inp6.mouse_clicks == []
+        assert list(rt6.state_store.deployed()) == stale
+    finally:
+        rt6.shutdown()
 
 
 def test_observe_mode_f5_pause_on_mark_taps_pause(tmp_path: Any) -> None:
@@ -1844,6 +1872,151 @@ def test_run_worker_waits_for_entry_pause_and_writes_session_log(
         assert "version=" in text
         assert "WAA run end" in text
         assert "phase=" in text
+    finally:
+        rt.shutdown()
+
+
+@pytest.mark.parametrize("start_pause", [False, True])
+def test_stop_while_switching_speed_is_not_lost(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, start_pause: bool
+) -> None:
+    """切 2 倍速期间按停止：一个动作都不做，也不额外按暂停。"""
+    from waa.io import RunRecorder
+
+    monkeypatch.setattr("waa.logging_setup.app_root", lambda: str(tmp_path))
+    rt = WaaRuntime(
+        axes_dir=str(tmp_path / "axes"),
+        capture_bus=CaptureBus(hwnd=0),
+        touch=FakeTouch(),
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    try:
+        rt.state_store.update_tick(
+            HudSnapshot(1, 1.0, True, False, 1.0, False, True),
+            ClockSnapshot(1, 1.0, frame=0, in_battle=True, armed=True, running=True, speed_m=1.0),
+        )
+        rt.clock_pump._last_speed_white = True
+        assert rt.clock_pump.last_speed_white is True
+        doc = AxisDocument(
+            settings=AxisSettings(
+                default_2x=True,
+                start_pause=start_pause,
+                entry_pause=EntryPauseConfig(enabled=False),
+            ),
+            actions=[AxisAction(id="a", frame=0, kind="pause")],
+        )
+        prim = ActionPrimitives(
+            touch=FakeTouch(),
+            input_win32=FakeInputWin32(),
+            state_store=rt.state_store,
+            geometry=ViewportGeometry.from_16_9(1280, 720),
+        )
+        sched = AxisScheduler(
+            doc=doc,
+            state_store=rt.state_store,
+            event_bus=rt.event_bus,
+            clock=rt.clock_pump.clock,
+            primitives=prim,
+            verifier=ActionVerifier(),
+        )
+        calls: list[str] = []
+        prim.ensure_speed = lambda *_a, **_k: sched.request_stop() or True  # type: ignore[method-assign]
+        prim.tap_space = lambda *_a, **_k: calls.append("space")  # type: ignore[method-assign]
+        prim.pause = lambda *_a, **_k: calls.append("pause") or True  # type: ignore[method-assign]
+        rec = RunRecorder(run_dir=str(tmp_path / "rec"))
+        worker = threading.Thread(
+            target=rt._run_worker, args=(sched, prim, doc, None, rec, lambda: None), daemon=True
+        )
+        worker.start()
+        worker.join(timeout=3.0)
+        alive = worker.is_alive()
+        sched.request_stop()
+        worker.join(timeout=3.0)
+
+        assert not alive, "停止被吞掉，轴还在跑"
+        assert rt.state_store.snapshot().results == {}
+        assert calls == ["pause"]  # 只有「停止」自己那一次
+        assert rt.state_store.snapshot().phase == "已停止"
+    finally:
+        rt.shutdown()
+
+
+def test_prepare_round_builds_everything_new_in_order(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """连准备两局：全部新建，上一局的回费回调不再被叫到；顺序是换时钟 → 预加载 → 挂开局暂停 → 记录。"""
+    import waa.engine.runtime as rt_mod
+    from waa.io import RunRecorder
+
+    made = iter(range(10))
+    monkeypatch.setattr(
+        rt_mod, "RunRecorder", lambda: RunRecorder(run_dir=str(tmp_path / f"rec{next(made)}"))
+    )
+    bus = CaptureBus(hwnd=0)
+    rt = WaaRuntime(
+        axes_dir=str(tmp_path / "axes"),
+        capture_bus=bus,
+        touch=FakeTouch(),
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    try:
+        pump = rt.clock_pump
+        order: list[str] = []
+
+        def _spy(obj: Any, name: str) -> None:
+            orig = getattr(obj, name)
+
+            def _call(*a: Any, **k: Any) -> Any:
+                order.append(name)
+                return orig(*a, **k)
+
+            monkeypatch.setattr(obj, name, _call)
+
+        _spy(pump, "switch_clock")
+        _spy(rt._card_detector, "preload")
+        _spy(pump, "set_entry_pause")
+        _spy(pump, "set_clock_tick_callback")
+        doc = AxisDocument(
+            settings=AxisSettings(entry_pause=EntryPauseConfig(enabled=True, trigger="speed")),
+            actions=[],
+        )
+
+        def _prepare() -> Any:
+            return rt._prepare_round(doc, None, 0, bus, "cost_bar", None)
+
+        sched1, prim1, rec1, unsub1 = _prepare()
+        assert order == [
+            "switch_clock",
+            "preload",
+            "set_entry_pause",
+            "set_clock_tick_callback",
+        ]
+        clock1, ep1 = pump.clock, pump.entry_pause
+        assert sched1.clock is clock1 and ep1 is not None
+        fired: list[int] = []
+        clock1.set_rate_callback(lambda ev: fired.append(ev.frame))
+        clock1.set_rate_events([RateEvent(5, 200.0, action_id="r")])
+
+        with rt._lock:
+            rt._scheduler, rt._recorder, rt._recorder_unsub = sched1, rec1, unsub1
+        rt._finish_round(sched1, rec1, unsub1)
+        assert rec1.closed and pump.entry_pause is None
+        assert rt._scheduler is None and rt._recorder is None
+
+        sched2, prim2, rec2, unsub2 = _prepare()
+        assert sched2 is not sched1 and prim2 is not prim1 and rec2 is not rec1
+        assert pump.clock is not clock1 and sched2.clock is pump.clock
+        assert pump.entry_pause is not None and pump.entry_pause is not ep1
+        assert sched2.stop_event is not sched1.stop_event
+        pump.clock.rebase_frame(10)
+        assert fired == []
+        clock1.rebase_frame(10)
+        assert fired == [5]  # 回调本身是会响的
+        rt._finish_round(sched2, rec2, unsub2)
     finally:
         rt.shutdown()
 

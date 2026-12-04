@@ -2,6 +2,7 @@
 
 ``LeaveBattle``（步骤 3）：只点失败页、失败的结算页，认到地图就停。
 ``EnterStage``（步骤 4）：地图点目标关、详情点演习，认到编队就停。
+``StartBattle``（步骤 5）：蓝色演习编队点开始行动，认到战斗就停。
 
 画面、鼠标、时间都从外面传进来，离线能测。规矩见 ``docs/stage_nav_plan.md`` 第 3 节：
 认出才点、连续两次一致才点、每步只点 1 次不补点，任何一条不满足就停。
@@ -19,12 +20,13 @@ from .nav_policy import Confirmer, Decision, Point, RoundTracker, Target, decide
 
 LEAVE_ACTIONS = ("失败页点空白", "结算页点空白")
 ENTER_ACTIONS = ("点目标关", "点演习")
+START_ACTIONS = ("编队点开始行动",)
 DWELL_S = 2.0  # 同一画面稳定这么久才点（结算页有动画）
 MOUSE_STILL_S = 1.0  # 点之前鼠标要静止这么久
 NO_REACTION_S = 8.0  # 点完还是同一画面
 NEXT_PAGE_S = 20.0  # 点完离开了，但没等到下一个画面
 MOUSE_TOLERANCE_PX = 3
-REFUSE_S = 5.0  # 进关时同一画面连着这么久都不对才停
+REFUSE_S = 5.0  # 进关、开始时同一画面连着这么久都不对才停
 
 
 class NavHands(Protocol):
@@ -87,9 +89,15 @@ class _ClickFlow:
         self._pending: str | None = None  # 点过之后还没离开的画面
         self._left_hits = 0
         self._click_at = 0.0
+        self._bad_kind: str | None = None  # 连着不对的画面
+        self._bad_since = 0.0
 
     def feed(self, page: NavPage, t: float) -> NavResult | None:
         raise NotImplementedError
+
+    def _before_click(self) -> str | None:
+        """鼠标点下去之前最后一步；返回原因就不点。"""
+        return None
 
     def _watch_mouse(self, t: float) -> NavResult | None:
         mouse = self._hands.mouse()
@@ -162,6 +170,9 @@ class _ClickFlow:
             return self._fail("not_ready", f"没有点：{problem}")
         if self._mouse_at is None or not _near(self._hands.mouse(), self._mouse_at):
             return None  # 刚动了一下，重新等它静止
+        problem = self._before_click()
+        if problem is not None:
+            return self._fail("not_ready", f"没有点：{problem}")
         assert done.point is not None
         self.clicked.append(done.action)
         self._pending, self._left_hits, self._click_at = page.kind, 0, t
@@ -175,6 +186,15 @@ class _ClickFlow:
         data = {"action": done.action, "point": done.point, "page": page.kind}
         self._event("click", data | {"mouse_held_s": held})
         return self._fail("user_mouse", "点的时候鼠标被动了，已停止") if moved else None
+
+    def _refuse_if_lasting(self, page: NavPage, done: Decision, t: float) -> NavResult | None:
+        """切换画面时会短暂认成「不对」，连着 ``REFUSE_S`` 都不对才停。"""
+        self._steady = None
+        if self._bad_kind != page.kind:
+            self._bad_kind, self._bad_since = page.kind, t
+        if t - self._bad_since >= REFUSE_S:
+            return self._fail("refused", "；".join(done.reasons))
+        return None
 
     def _fail(self, code: str, message: str) -> NavResult:
         return NavResult(False, code, message)
@@ -232,10 +252,7 @@ class LeaveBattle(_ClickFlow):
 
 
 class EnterStage(_ClickFlow):
-    """从地图走到编队页：点目标关 → 核对详情 → 点演习 → 认到蓝色编队就停。
-
-    切换画面时会短暂认成「不对」，所以连着 ``REFUSE_S`` 都不对才停。
-    """
+    """从地图走到编队页：点目标关 → 核对详情 → 点演习 → 认到蓝色编队就停。"""
 
     allowed = ENTER_ACTIONS
     dwell_s = 1.0
@@ -244,17 +261,6 @@ class EnterStage(_ClickFlow):
 
     # 到这个画面之前，程序必须点过什么
     _needs = {"map": (), "detail": ENTER_ACTIONS[:1], "squad": ENTER_ACTIONS}
-
-    def __init__(
-        self,
-        target: Target,
-        hands: NavHands,
-        *,
-        on_event: Callable[[str, dict[str, Any]], None] = lambda _name, _data: None,
-    ) -> None:
-        super().__init__(target, hands, on_event=on_event)
-        self._bad_kind: str | None = None
-        self._bad_since = 0.0
 
     def feed(self, page: NavPage, t: float) -> NavResult | None:
         stopped = self._watch_mouse(t)
@@ -274,15 +280,61 @@ class EnterStage(_ClickFlow):
         if any(action not in self.clicked for action in self._needs[page.kind]):
             return self._fail("left_by_user", f"不是程序点进来的：{page.kind}，已停止")
         if done.verdict != "click" or done.point is None:
-            self._steady = None
-            if self._bad_kind != page.kind:
-                self._bad_kind, self._bad_since = page.kind, t
-            if t - self._bad_since >= REFUSE_S:
-                return self._fail("refused", "；".join(done.reasons))
-            return None
+            return self._refuse_if_lasting(page, done, t)
         self._bad_kind = None
         if page.kind == "squad":
             return NavResult(True, "on_squad", "已到蓝色演习编队，没有点开始行动")
+        return self._click_when_steady(page, done, t)
+
+
+class StartBattle(_ClickFlow):
+    """蓝色演习编队点 1 下开始行动，看清战斗 HUD 就停。
+
+    ``before_click`` 在鼠标点下去之前叫一次，返回原因就不点。
+    """
+
+    allowed = START_ACTIONS
+    dwell_s = 1.0
+    next_page_s = 15.0  # 点完到看清战斗
+
+    def __init__(
+        self,
+        target: Target,
+        hands: NavHands,
+        *,
+        before_click: Callable[[], str | None] = lambda: None,
+        on_event: Callable[[str, dict[str, Any]], None] = lambda _name, _data: None,
+    ) -> None:
+        super().__init__(target, hands, on_event=on_event)
+        self._hook = before_click
+
+    def _before_click(self) -> str | None:
+        return self._hook()
+
+    def feed(self, page: NavPage, t: float) -> NavResult | None:
+        if self.clicked:  # 进图这段不能丢前台，否则后面的按键会落到别的窗口
+            problem = self._hands.problem()
+            if problem is not None:
+                return self._fail("not_ready", f"已经点了开始行动，之后停止：{problem}")
+        stopped = self._watch_mouse(t)
+        if stopped is not None:
+            return stopped
+        if self._watch_hud(page):
+            if self.clicked:
+                return NavResult(True, "in_battle", "已进战斗")
+            return self._fail("unexpected_battle", "正在战斗中，已停止")
+        got = self._confirm(page, decide(page, self.target), t)
+        return self._act(page, got, t) if isinstance(got, Decision) else got
+
+    def _act(self, page: NavPage, done: Decision, t: float) -> NavResult | None:
+        if page.kind in ("unknown", "unsupported"):
+            self._steady = self._bad_kind = None
+            return None
+        if page.kind != "squad":
+            return self._fail("unexpected_page", f"没想到会到这个画面：{page.kind}，已停止")
+        if done.verdict != "click" or done.point is None:
+            return self._refuse_if_lasting(page, done, t)
+        self._bad_kind = None
         return self._click_when_steady(page, done, t)
 
 

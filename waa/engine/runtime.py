@@ -463,6 +463,35 @@ class WaaRuntime:
         mode_str = str(clock_mode or doc.settings.clock_mode).strip().lower()
         if mode_str not in VALID_CLOCK_MODES:
             raise ValueError(f"不支持的时钟模式：{mode_str!r}")
+        scheduler, primitives, recorder, unsub = self._prepare_round(
+            doc, projector, hwnd, bus, mode_str, start_frame
+        )
+
+        t = threading.Thread(
+            target=self._run_worker,
+            args=(scheduler, primitives, doc, start_frame, recorder, unsub),
+            name="waa-scheduler",
+            daemon=True,
+        )
+        with self._lock:
+            self._recorder, self._recorder_unsub, self._scheduler, self._run_thread = (
+                recorder,
+                unsub,
+                scheduler,
+                t,
+            )
+        t.start()
+
+    def _prepare_round(
+        self,
+        doc: AxisDocument,
+        projector: MapProjector | None,
+        hwnd: int,
+        bus: CaptureBus,
+        mode_str: str,
+        start_frame: int | None,
+    ) -> tuple[AxisScheduler, ActionPrimitives, RunRecorder, Any]:
+        """准备新的一局：换时钟、建执行器、挂开局暂停，每次全部新建；顺序不能换。"""
         self._clock_pump.switch_clock(
             mode_str,  # type: ignore[arg-type]
             doc,
@@ -506,21 +535,25 @@ class WaaRuntime:
         self._clock_pump.set_clock_tick_callback(
             lambda clk: None if recorder.closed else recorder.record_clock_row(clk)
         )
+        return scheduler, primitives, recorder, unsub
 
-        t = threading.Thread(
-            target=self._run_worker,
-            args=(scheduler, primitives, doc, start_frame, recorder, unsub),
-            name="waa-scheduler",
-            daemon=True,
-        )
+    def _finish_round(
+        self, scheduler: AxisScheduler, recorder: RunRecorder, unsub: Any
+    ) -> None:
+        """这一局的收尾：撤开局暂停、关运行记录。"""
+        self._clock_pump.set_entry_pause(None)
+        self._clock_pump.cancel_battle_start()
+        for fn in (unsub, recorder.close):
+            try:
+                fn()
+            except Exception:
+                pass
         with self._lock:
-            self._recorder, self._recorder_unsub, self._scheduler, self._run_thread = (
-                recorder,
-                unsub,
-                scheduler,
-                t,
-            )
-        t.start()
+            if self._recorder is recorder:
+                self._clock_pump.set_clock_tick_callback(None)
+                self._recorder = self._recorder_unsub = None
+            if self._scheduler is scheduler:
+                self._scheduler = None
 
     def _run_worker(
         self,
@@ -573,7 +606,7 @@ class WaaRuntime:
 
                 if doc.settings.default_2x:
                     primitives.ensure_speed(2)
-                if doc.settings.start_pause:
+                if doc.settings.start_pause and not scheduler.stop_event.is_set():
                     ep_paused = bool(
                         ep is not None
                         and (
@@ -596,19 +629,7 @@ class WaaRuntime:
             self._state_store.set_error(f"调度器异常：{exc}")
             self._state_store.set_phase("异常停止")
         finally:
-            self._clock_pump.set_entry_pause(None)
-            self._clock_pump.cancel_battle_start()
-            for fn in (unsub, recorder.close):
-                try:
-                    fn()
-                except Exception:
-                    pass
-            with self._lock:
-                if self._recorder is recorder:
-                    self._clock_pump.set_clock_tick_callback(None)
-                    self._recorder = self._recorder_unsub = None
-                if self._scheduler is scheduler:
-                    self._scheduler = None
+            self._finish_round(scheduler, recorder, unsub)
             snap = self._state_store.snapshot()
             logger.info(
                 "=== WAA run end | version=%s (%s) | phase=%s | axis=%s | error=%s ===",
@@ -705,6 +726,10 @@ class WaaRuntime:
 
         prev_frame = self._clock_pump.arm_new_battle()
         logger.info("编队界面进新的一局：帧号归零（归零前 %d）", prev_frame)
+        # 不清的话，调度器会把上一把的干员当成已经在场上
+        stale_count = len(self._state_store.deployed())
+        self._state_store.set_deployed([])
+        logger.info("清空上一把的部署列表（%d 个）", stale_count)
 
         hwnd = self._clock_pump.hwnd
         overall_deadline = time.perf_counter() + max(0.05, float(timeout_s))
