@@ -466,3 +466,21 @@ def test_nav_look_never_touches_input_or_local_service():
     src += Path(nd.__file__).read_text(encoding="utf-8")
     for word in ("mouse_", "press_key", "key_down", "focus_window", "TouchDevice", "8765", "urllib"):
         assert word not in src
+
+
+def test_look_now_prints_one_line_and_saves_small_jpg(detector, tmp_path):
+    frame = _paste("failed")
+    small = tmp_path / "小" / "last_small.jpg"
+    line = nav_look.look_now(detector, lambda _img: [], grab=lambda: frame, small_path=small)
+    assert "\n" not in line and line.startswith("画面：任务失败页")
+    assert "各项分数" not in line
+    img = cv2.imdecode(np.fromfile(str(small), dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert img.shape[1] == nav_look.SMALL_WIDTH
+
+
+def test_look_now_reports_grab_failure(detector, tmp_path):
+    def boom():
+        raise nav_look.SnapError("没找到明日方舟窗口")
+
+    line = nav_look.look_now(detector, lambda _img: [], grab=boom, small_path=tmp_path / "x.jpg")
+    assert line == "没看成：没找到明日方舟窗口"

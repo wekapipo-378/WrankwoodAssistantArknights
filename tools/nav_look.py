@@ -3,6 +3,8 @@
 用法：运行后切到游戏按 F9；回黑窗输入 q 退出。每次看的那张图会存到
 ``out/nav_shots/look/``（不进 git），认错时方便查。
 也可以直接看截图文件：``nav_look.py 图1.png 图2.png``
+``nav_look.py --now``：马上抓一帧，打成一行字（给 Claude 省看图的 token），
+顺手存一张缩小图 ``out/nav_shots/look/last_small.jpg``（每次覆盖），要看再看。
 """
 
 from __future__ import annotations
@@ -106,6 +108,41 @@ def look_once(
     return lines
 
 
+def one_line(page: NavPage) -> str:
+    """``describe`` 压成一行，不带各项分数。"""
+    parts = [ln.strip() for ln in describe(page) if not ln.strip().startswith("各项分数")]
+    return " | ".join(parts)
+
+
+SMALL_PATH = LOOK_DIR / "last_small.jpg"
+SMALL_WIDTH = 640
+
+
+def save_small(frame: np.ndarray, path: Path = SMALL_PATH) -> None:
+    h, w = frame.shape[:2]
+    scale = SMALL_WIDTH / w if w > SMALL_WIDTH else 1.0
+    small = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    if ok:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        buf.tofile(str(path))
+
+
+def look_now(
+    detector: NavDetector,
+    ocr: OcrLines,
+    *,
+    grab: Callable[[], np.ndarray] = grab_frame,
+    small_path: Path = SMALL_PATH,
+) -> str:
+    try:
+        frame = grab()
+    except SnapError as exc:
+        return f"没看成：{exc}"
+    save_small(frame, small_path)
+    return one_line(detector.detect(frame, ocr=ocr))
+
+
 def look_live(detector: NavDetector, ocr: OcrLines) -> int:
     ensure_dpi_awareness()
 
@@ -137,6 +174,8 @@ def look_live(detector: NavDetector, ocr: OcrLines) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     service = OcrService()
 
     def ocr(img: np.ndarray) -> list[str]:
@@ -144,6 +183,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         detector = NavDetector()
+        if args == ["--now"]:
+            ensure_dpi_awareness()
+            print(look_now(detector, ocr))
+            return 0
         return look_files(args, detector, ocr) if args else look_live(detector, ocr)
     finally:
         service.close()
