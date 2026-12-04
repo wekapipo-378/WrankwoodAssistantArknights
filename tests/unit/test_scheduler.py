@@ -2250,6 +2250,46 @@ def test_exit_reason_user_stop_still_pauses(
     assert len(touch.events) == 4
 
 
+def _pause_taps(
+    monkeypatch: pytest.MonkeyPatch, *, ends_run: bool, stay: bool = True
+) -> tuple[AxisScheduler, BattleStateStore, int]:
+    sched, store, _bus, clk, touch, _inp, _prim = _exit_reason_sched(monkeypatch)
+    sched.end_pause_ends_run = ends_run
+    clk.set_state(running=True, store=store)
+    _during_action(sched, lambda: None)
+    before = len(touch.events)
+    sleeps = [0]
+
+    def _sleep(_s: float) -> None:  # 卡在轴完成的等待里就停，免得测试卡死
+        sleeps[0] += 1
+        if sleeps[0] > 50:
+            sched.request_stop()
+
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", _sleep)
+    sched.run(start_frame=300, stay_alive_on_complete=stay)
+    return sched, store, len(touch.events) - before
+
+
+def test_end_pause_ends_run_exits_after_pause(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO", logger="waa.engine.scheduler"):
+        sched, store, taps = _pause_taps(monkeypatch, ends_run=True)
+    assert sched.exit_reason == "end_pause"
+    assert "退出原因：轴打完后暂停" in caplog.text
+    assert store.snapshot().phase == "轴完成"
+    assert not store.snapshot().error
+    assert taps > 0  # 暂停了游戏
+    # 和不留守时轴打完的那一次暂停一样多：退出时不再补按
+    _sched2, _store2, taps_once = _pause_taps(monkeypatch, ends_run=False, stay=False)
+    assert taps == taps_once
+
+
+def test_end_pause_ends_run_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    sched, *_ = _exit_reason_sched(monkeypatch)
+    assert sched.end_pause_ends_run is False
+
+
 def test_exit_reason_user_stop_from_primitive(monkeypatch: pytest.MonkeyPatch) -> None:
     sched, *_rest, prim = _exit_reason_sched(monkeypatch)
 

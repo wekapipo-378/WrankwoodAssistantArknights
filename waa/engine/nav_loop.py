@@ -10,7 +10,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .nav_policy import Outcome, RoundTracker
 from .scheduler import EXIT_REASON_TEXT
@@ -40,12 +40,16 @@ def capture_problem(bus: CaptureBus) -> str | None:
     return None
 
 
-def judge_round(exit_reason: str | None, *, stop_requested: bool) -> tuple[bool, str]:
+def judge_round(
+    exit_reason: str | None, *, stop_requested: bool, stop_reason: str | None = None
+) -> tuple[bool, str]:
     """只有「离开战斗」且循环没被停才算正常打完；其它值和 None 一律停下。"""
     if stop_requested:
-        return False, "用户停止"
+        return False, stop_reason or "用户停止"
     if exit_reason == "out_of_battle":
         return True, "正常打完一把（离开战斗）"
+    if exit_reason == "end_pause":
+        return False, "开了「结束后暂停」：轴打完已暂停游戏，交给你手动打"
     if exit_reason is None:
         return False, "这一把没打起来（进图失败或没看到开局帧）"
     return False, f"这一把没正常打完：{EXIT_REASON_TEXT.get(exit_reason, exit_reason)}"
@@ -128,11 +132,14 @@ class NavLoop:
         self,
         watcher: RoundWatcher,
         *,
+        stage_code: str,
         clock: Callable[[], float] = time.perf_counter,
         poll_s: float = 0.1,
         timeout_s: float = SETTLE_TIMEOUT_S,
     ) -> None:
         self.stop_event = threading.Event()
+        self.stop_reason: str | None = None  # 第一次停的原因；网页停止 = 「用户停止」
+        self.stage_code = stage_code.strip()  # 启动时的关卡，中途换了就停
         self._battle = threading.Event()  # 战斗中：进到战斗画面起，到调度器退出
         self.watcher = watcher
         self.outcome: Outcome | None = None
@@ -145,8 +152,19 @@ class NavLoop:
     def stopped(self) -> bool:
         return self.stop_event.is_set()
 
-    def request_stop(self) -> None:
+    def request_stop(self, reason: str = "用户停止") -> None:
+        if self.stop_reason is None:
+            self.stop_reason = reason
         self.stop_event.set()
+
+    def round_problem(self, doc: Any) -> str | None:
+        """当前的轴还能不能接着自动重进：开了「结束后暂停」或换了关卡就不行。"""
+        new = str(doc.meta.stage_code or "").strip()
+        if new != self.stage_code:
+            return f"关卡从 {self.stage_code} 换成了 {new or '（空）'}"
+        if doc.settings.end_pause:
+            return "开了「结束后暂停」"
+        return None
 
     @property
     def in_battle(self) -> bool:
@@ -162,7 +180,9 @@ class NavLoop:
     def finish_round(self, exit_reason: str | None) -> bool:
         """调度器真正退出、收尾做完之后调用；返回 True 表示正常打完并判出了结果。"""
         try:
-            ok, text = judge_round(exit_reason, stop_requested=self.stopped)
+            ok, text = judge_round(
+                exit_reason, stop_requested=self.stopped, stop_reason=self.stop_reason
+            )
             if not ok:
                 logger.info("自动重进停下：%s", text)
                 if self.watcher.error is not None:
@@ -177,7 +197,7 @@ class NavLoop:
         deadline = self._clock() + self._timeout_s
         while True:
             if self.stopped:
-                logger.info("自动重进停下：用户停止（等结算时）")
+                logger.info("自动重进停下：%s（等结算时）", self.stop_reason or "用户停止")
                 return False
             if self.watcher.error is not None:
                 self.error = self.watcher.error

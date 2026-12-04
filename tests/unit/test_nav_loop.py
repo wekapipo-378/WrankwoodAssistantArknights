@@ -72,6 +72,7 @@ class _FakeWatcher:
 
 
 def _nav(watcher: Any = None, **k: Any) -> NavLoop:
+    k.setdefault("stage_code", "1-7")
     return NavLoop(watcher if watcher is not None else _FakeWatcher(), poll_s=0.0, **k)
 
 
@@ -227,6 +228,7 @@ def _run_worker(
     rt = rt or _bare_runtime(tmp_path)
     doc = AxisDocument(meta=AxisMeta(name="t", stage_code="1-7"))
     doc.settings.entry_pause.enabled = False
+    doc.settings.end_pause = False  # 开着的话启动就被拒绝，到不了这里
     order: list[str] = []
     monkeypatch.setattr(rt, "_finish_round", lambda *_a: order.append("finish"))
     monkeypatch.setattr("waa.engine.runtime.start_session_log", lambda **_k: None)
@@ -708,3 +710,203 @@ def test_f5_f6_blocked_once_screen_leaves_battle(
     assert caplog.text.count("导航中") == 2
     gate.set()
     t.join(1)
+
+
+# ---- 5-5e 中途改设置就停 ----
+
+
+def test_end_pause_exit_hands_over() -> None:
+    ok, text = judge_round("end_pause", stop_requested=False)
+    assert ok is False
+    assert "结束后暂停" in text and "手动" in text
+
+
+def test_stop_reason_is_written_not_user_stop(caplog: pytest.LogCaptureFixture) -> None:
+    nav = _nav()
+    nav.request_stop("关卡从 1-7 换成了 1-8")
+    with caplog.at_level(logging.INFO):
+        assert nav.finish_round("out_of_battle") is False
+    assert "关卡从 1-7 换成了 1-8" in caplog.text
+    assert "用户停止" not in caplog.text
+
+
+def test_first_stop_reason_wins() -> None:
+    nav = _nav()
+    nav.request_stop("关卡从 1-7 换成了 1-8")
+    nav.request_stop()
+    assert nav.stop_reason == "关卡从 1-7 换成了 1-8"
+    assert _nav().stop_reason is None
+
+
+def test_stop_reason_while_waiting_settle(caplog: pytest.LogCaptureFixture) -> None:
+    nav = _nav(_FakeWatcher(None))
+    nav.request_stop("关卡从 1-7 换成了 1-8")
+    with caplog.at_level(logging.INFO):
+        assert nav._wait_outcome() is False
+    assert "关卡从 1-7 换成了 1-8" in caplog.text
+    assert "用户停止" not in caplog.text
+
+
+def _doc(stage: str = "1-7", end_pause: bool = False) -> AxisDocument:
+    doc = AxisDocument(meta=AxisMeta(name="t", stage_code=stage))
+    doc.settings.end_pause = end_pause
+    return doc
+
+
+def test_round_problem() -> None:
+    nav = _nav(stage_code="1-7")
+    assert nav.round_problem(_doc()) is None
+    assert nav.round_problem(_doc(" 1-7 ")) is None
+    assert "结束后暂停" in (nav.round_problem(_doc(end_pause=True)) or "")
+    assert "1-8" in (nav.round_problem(_doc("1-8")) or "")
+
+
+class _HotScheduler(_FakeScheduler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hot: list[AxisDocument] = []
+        self.projector: Any = None
+
+    def hot_update_axis(self, doc: AxisDocument) -> int:
+        self.hot.append(doc)
+        return 0
+
+
+def _running_nav(
+    tmp_path: Path, *, with_scheduler: bool = True
+) -> tuple[WaaRuntime, NavLoop, _HotScheduler, threading.Event, threading.Thread]:
+    """自动重进在跑：with_scheduler=False 表示调度器已退出、正在等结算。"""
+    rt = _bare_runtime(tmp_path)
+    rt._doc = _doc()
+    t, gate = _alive_thread()
+    nav, sch = _nav(stage_code="1-7"), _HotScheduler()
+    rt._run_thread, rt._nav_loop = t, nav  # type: ignore[assignment]
+    if with_scheduler:
+        rt._scheduler = sch  # type: ignore[assignment]
+    return rt, nav, sch, gate, t
+
+
+def test_stage_change_while_fighting_stops_now(tmp_path: Path) -> None:
+    rt, nav, sch, gate, t = _running_nav(tmp_path)
+    rt.update_current_axis(_doc("1-8"))
+    assert nav.stopped
+    assert "1-8" in (nav.stop_reason or "")
+    assert sch.stop_calls == 1
+    assert sch.hot == []  # 新关卡的地图不套到正在打的这一把
+    assert "1-8" in rt._state_store.snapshot().error
+    assert rt.is_running is False
+    gate.set()
+    t.join(1)
+
+
+def test_stage_change_while_waiting_settle_stops(tmp_path: Path) -> None:
+    rt, nav, _sch, gate, t = _running_nav(tmp_path, with_scheduler=False)
+    rt.update_current_axis(_doc("1-8"))
+    assert nav.stopped
+    assert "1-8" in (nav.stop_reason or "")
+    gate.set()
+    t.join(1)
+
+
+def test_end_pause_while_fighting_hot_updates_no_stop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    rt, nav, sch, gate, t = _running_nav(tmp_path)
+    new = _doc(end_pause=True)
+    with caplog.at_level(logging.INFO):
+        rt.update_current_axis(new)
+    assert sch.hot == [new]  # 调度器拿到 end_pause，轴打完自己暂停并退出
+    assert not nav.stopped
+    assert sch.stop_calls == 0
+    assert "结束后暂停" in caplog.text
+    gate.set()
+    t.join(1)
+
+
+def test_end_pause_while_waiting_settle_no_stop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    rt, nav, _sch, gate, t = _running_nav(tmp_path, with_scheduler=False)
+    with caplog.at_level(logging.INFO):
+        rt.update_current_axis(_doc(end_pause=True))
+    assert not nav.stopped  # 这一把照常判完结果，下一把开打前再停
+    assert "结束后暂停" in caplog.text
+    gate.set()
+    t.join(1)
+
+
+def test_plain_edit_hot_updates(tmp_path: Path) -> None:
+    rt, nav, sch, gate, t = _running_nav(tmp_path)
+    new = _doc()
+    rt.update_current_axis(new)
+    assert sch.hot == [new]
+    assert not nav.stopped
+    assert sch.stop_calls == 0
+    assert not rt._state_store.snapshot().error
+    gate.set()
+    t.join(1)
+
+
+@pytest.mark.parametrize(
+    ("doc", "word"), [(_doc(end_pause=True), "结束后暂停"), (_doc("1-8"), "1-8")]
+)
+def test_worker_checks_settings_before_round(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    doc: AxisDocument,
+    word: str,
+) -> None:
+    rt = _bare_runtime(tmp_path)
+    rt._doc = doc
+    entered: list[int] = []
+    monkeypatch.setattr(rt, "_enter_battle_from_squad", lambda *_a: entered.append(1) or True)
+    nav = _nav(stage_code="1-7")
+    sch = _FakeWorkerScheduler("out_of_battle")
+    with caplog.at_level(logging.INFO):
+        order = _run_worker(tmp_path, monkeypatch, sch, nav, rt)
+    assert entered == []
+    assert "正常打完" not in caplog.text
+    assert word in caplog.text
+    assert nav.stopped
+    assert order[:2] == ["finish", "judge"]
+    assert any(word in o for o in order[2:])  # 网页上也看得到原因
+
+
+def test_worker_settings_ok_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rt = _bare_runtime(tmp_path)
+    rt._doc = _doc()
+    nav = _nav(_FakeWatcher("success"), stage_code="1-7")
+    with caplog.at_level(logging.INFO):
+        _run_worker(tmp_path, monkeypatch, _FakeWorkerScheduler("out_of_battle"), nav, rt)
+    assert "正常打完" in caplog.text
+
+
+def test_worker_end_pause_exit_hands_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rt = _bare_runtime(tmp_path)
+    rt._doc = _doc()
+    watcher = _FakeWatcher("success")
+    nav = _nav(watcher, stage_code="1-7")
+    with caplog.at_level(logging.INFO):
+        _run_worker(tmp_path, monkeypatch, _FakeWorkerScheduler("end_pause"), nav, rt)
+    assert "手动" in caplog.text
+    assert "成功" not in caplog.text  # 不等结算
+    assert watcher.calls == ["start", "stop"]
+
+
+def test_runtime_nav_remembers_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, calls = _runtime(tmp_path, monkeypatch)
+    (tmp_path / "nav_dev.json").write_text('{"auto_restart": true}', encoding="utf-8")
+
+    class _T:
+        code, name = "1-7", "暴君"
+
+    monkeypatch.setattr("waa.engine.runtime.check_auto_restart", lambda *_a, **_k: _T())
+    with pytest.raises(RuntimeError, match="已建调度器"):
+        rt.start_run()
+    assert rt._nav_loop is not None
+    assert rt._nav_loop.stage_code == "1-7"

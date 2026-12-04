@@ -57,6 +57,7 @@ EXIT_REASON_TEXT: dict[str, str] = {
     "out_of_battle": "离开战斗",
     "rollback": "帧号回退",
     "bullet_exit_failed": "退出子弹时间失败",
+    "end_pause": "轴打完后暂停",
     "error": "异常",
 }
 
@@ -258,6 +259,7 @@ class AxisScheduler:
         advance_blind_fn: Callable[[int], int] | None = None,
         frame_offset_fn: Callable[[], int] | None = None,
         leave_battle_is_normal: bool = False,
+        end_pause_ends_run: bool = False,
     ) -> None:
         self.doc = doc
         self.state_store = state_store
@@ -281,6 +283,8 @@ class AxisScheduler:
         self._frame_offset_fn = frame_offset_fn
         # 开着时：离开战斗算正常结束，不报红字，收尾不点暂停（菜单里会误点）
         self.leave_battle_is_normal = bool(leave_battle_is_normal)
+        # 自动重进：「结束后暂停」轴打完暂停游戏后直接退出，交给人手动打，不再等离开战斗
+        self.end_pause_ends_run = bool(end_pause_ends_run)
         self.exit_reason: str | None = None
 
         self._doc_lock = threading.RLock()
@@ -1524,6 +1528,11 @@ class AxisScheduler:
                 elif self.doc.settings.end_pause:
                     if self.primitives.is_running():
                         self.primitives.pause()
+                    if self.end_pause_ends_run:
+                        self._stop_with_reason("end_pause")
+                        self.state_store.set_phase("轴完成")
+                        self.event_bus.publish("run_finished", frame=self.current_frame())
+                        break
                     if stay_alive_on_complete:
                         # Lock end-of-axis stay-alive wait behind manual_pause so WebUI
                         # auto-save hot_update_axis() never fires half-edited actions early.

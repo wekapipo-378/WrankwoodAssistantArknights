@@ -379,17 +379,32 @@ class WaaRuntime:
             if not preserve_path:
                 self._axis_path = axis_path
             self._current_projector = proj
-            scheduler, running = self._scheduler, self.is_running
+            scheduler, running, nav = self._scheduler, self.is_running, self._nav_loop
 
         self._card_detector.set_scope(doc.referenced_units())
         if reset_results and not running:
             self._state_store.reset_results()
             self._state_store.set_error("")
-        if running and scheduler is not None:
+        problem = nav.round_problem(doc) if running and nav is not None else None
+        if problem is not None and nav is not None and problem.startswith("关卡"):
+            # 换关卡：立刻停，新关卡的地图不套到正在打的这一把上
+            text = f"{problem}，自动重进停下"
+            logger.warning(text)
+            self._state_store.set_error(text)
+            nav.request_stop(problem)
+            if scheduler is not None:
+                scheduler.request_stop()
+        elif running and scheduler is not None:
             scheduler.projector = proj
             scheduler.hot_update_axis(doc)
         elif not running:
             self._clock_pump.switch_clock(doc.settings.clock_mode, doc, preserve_frame=True)
+        if problem is not None and not problem.startswith("关卡"):
+            logger.info(
+                "自动重进：%s，轴打完就暂停游戏并停下，交给你手动打"
+                "（轴已经打完的话，这一把判完结果后停，不再重进）",
+                problem,
+            )
 
         extra: dict[str, Any] = {"path": event_path} if event_kind == "axis_loaded" else {}
         self._event_bus.publish(
@@ -522,7 +537,7 @@ class WaaRuntime:
 
         nav = None
         if self._check_nav_dev(doc, hwnd):
-            nav = NavLoop(RoundWatcher(NavDetector(), bus))
+            nav = NavLoop(RoundWatcher(NavDetector(), bus), stage_code=doc.meta.stage_code)
         with self._lock:
             self._nav_loop = nav
         mode_str = str(clock_mode or doc.settings.clock_mode).strip().lower()
@@ -625,6 +640,7 @@ class WaaRuntime:
             advance_blind_fn=self._clock_pump.advance_blind,
             frame_offset_fn=lambda: self._clock_pump.frame_offset,
             leave_battle_is_normal=leave_battle_is_normal,
+            end_pause_ends_run=leave_battle_is_normal,
         )
         self._clock_pump.set_entry_pause(
             doc.settings.entry_pause, on_pause=primitives.tap_entry_pause
@@ -681,6 +697,14 @@ class WaaRuntime:
                 self._clock_pump.clock_mode,
                 session_log_path or "-",
             )
+            if nav is not None:
+                with self._lock:
+                    current = self._doc or doc
+                problem = nav.round_problem(current)  # 每把开打前用当前的轴再查一次
+                if problem is not None:
+                    self._state_store.set_error(f"{problem}，自动重进不再开打")
+                    nav.request_stop(problem)
+                    return
             with HighResTimer(1):
                 if start_frame is None and not self._state_store.clock().in_battle:
                     if not self._enter_battle_from_squad(scheduler, primitives):
