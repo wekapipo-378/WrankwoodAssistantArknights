@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path[:1]:
 from tools.nav_look import BLOCKER_TEXT, HUD_TEXT, KIND_TEXT  # noqa: E402
 from tools.nav_snap import SnapError, save_png, shot_name  # noqa: E402
 from waa.engine.nav_config import load_levels  # noqa: E402
+from waa.engine.nav_loop import capture_problem  # noqa: E402
 from waa.engine.nav_policy import (  # noqa: E402
     Confirmer,
     Decision,
@@ -202,15 +203,6 @@ def mouse_in_client(rect: tuple[int, int, int, int]) -> tuple[int, int] | None:
         return None
     x, y = pt.x - rect[0], pt.y - rect[1]
     return (x, y) if 0 <= x < rect[2] and 0 <= y < rect[3] else None
-
-
-def capture_problem(bus: CaptureBus) -> str | None:
-    """抓屏断了就说原因：不能拿着最后一张旧图继续判断。"""
-    if bus.error is not None:
-        return f"抓屏出错：{bus.error}"
-    if bus.closed or not bus.running:
-        return "抓屏断了（游戏关了？）"
-    return None
 
 
 def run_live(dry: DryRun, stop: threading.Event) -> int:

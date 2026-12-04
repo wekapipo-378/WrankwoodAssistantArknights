@@ -1,16 +1,43 @@
-"""自动重进的循环外壳（5-5b：只打一把，打完判结果，不重进）。
+"""自动重进的循环外壳（5-5c：只打一把，打完看结算判成败，不重进）。
 
 循环有自己的停止标志：调度器正常离开战斗时也会置 ``stop_event``，不能拿它判断用户停止。
+看血线程只看不点、不 OCR；判结果要等调度器真正退出、收尾做完，再等结算稳定。
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
+from .nav_policy import Outcome, RoundTracker
 from .scheduler import EXIT_REASON_TEXT
 
+if TYPE_CHECKING:
+    from waa.perception.nav_detector import NavDetector, NavPage
+    from waa.platform import CaptureBus
+
 logger = logging.getLogger(__name__)
+
+WATCH_PERIOD_S = 0.3  # 看血线程多久看一次
+SETTLE_STABLE_S = 2.0  # 结算页出现后这么久没再闪回战斗画面才判
+SETTLE_TIMEOUT_S = 20.0  # 收尾做完后这么久等不到稳定的结算 = 读不准
+OUTCOME_TEXT: dict[str, str] = {
+    "success": "成功（没扣血）",
+    "failed": "失败",
+    "unreadable": "读不准（没看清战斗结尾的血量）",
+}
+
+
+def capture_problem(bus: CaptureBus) -> str | None:
+    """抓屏断了就说原因：不能拿着最后一张旧图继续判断。"""
+    if bus.error is not None:
+        return f"抓屏出错：{bus.error}"
+    if bus.closed or not bus.running:
+        return "抓屏断了（游戏关了？）"
+    return None
 
 
 def judge_round(exit_reason: str | None, *, stop_requested: bool) -> tuple[bool, str]:
@@ -24,11 +51,94 @@ def judge_round(exit_reason: str | None, *, stop_requested: bool) -> tuple[bool,
     return False, f"这一把没正常打完：{EXIT_REASON_TEXT.get(exit_reason, exit_reason)}"
 
 
-class NavLoop:
-    """循环外壳：自己的停止标志 + 每把收尾后判结果。"""
+class RoundWatcher:
+    """看血线程：每 0.3 秒看一张最新截图交给 ``RoundTracker``；只看不点、不 OCR。
 
-    def __init__(self) -> None:
+    抓屏断了或自己出错就记下 ``error`` 并退出线程，不打断正在执行的轴。
+    """
+
+    def __init__(
+        self,
+        detector: NavDetector,
+        bus: CaptureBus,
+        *,
+        period_s: float = WATCH_PERIOD_S,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self._detector = detector
+        self._bus = bus
+        self._period_s = period_s
+        self._clock = clock
+        self._tracker = RoundTracker()
+        self._lock = threading.Lock()
+        self._halt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.error: str | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="waa-nav-watch", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._halt.set()
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=1.0)
+
+    def _loop(self) -> None:
+        while not self._halt.is_set():
+            try:
+                self._look_once()
+            except Exception as exc:
+                logger.exception("看血线程出错")
+                self.error = f"看血线程出错：{exc!r}"
+            if self.error is not None:
+                return
+            self._halt.wait(self._period_s)
+
+    def _look_once(self) -> None:
+        problem = capture_problem(self._bus)
+        if problem is not None:
+            self.error = problem
+            return
+        packet = self._bus.latest()
+        if packet is None:
+            return
+        self.feed(self._detector.detect(packet.bgr), self._clock())
+
+    def feed(self, page: NavPage, t: float) -> None:
+        with self._lock:
+            self._tracker.feed(page, t)
+
+    def ready(self, now: float) -> Outcome | None:
+        """结果定下来了就返回；还要等就返回 None。"""
+        with self._lock:
+            if self._tracker.failed:
+                return "failed"
+            since = self._tracker.settle_since
+            if since is None or now - since < SETTLE_STABLE_S:
+                return None
+            return self._tracker.outcome()
+
+
+class NavLoop:
+    """循环外壳：自己的停止标志 + 看血线程 + 每把收尾后判结果。"""
+
+    def __init__(
+        self,
+        watcher: RoundWatcher,
+        *,
+        clock: Callable[[], float] = time.perf_counter,
+        poll_s: float = 0.1,
+        timeout_s: float = SETTLE_TIMEOUT_S,
+    ) -> None:
         self.stop_event = threading.Event()
+        self.watcher = watcher
+        self.outcome: Outcome | None = None
+        self.error: str | None = None
+        self._clock = clock
+        self._poll_s = poll_s
+        self._timeout_s = timeout_s
 
     @property
     def stopped(self) -> bool:
@@ -37,11 +147,45 @@ class NavLoop:
     def request_stop(self) -> None:
         self.stop_event.set()
 
+    def start_watch(self) -> None:
+        self.watcher.start()
+
     def finish_round(self, exit_reason: str | None) -> bool:
-        """调度器真正退出、收尾做完之后调用；返回 True 表示正常打完。"""
-        ok, text = judge_round(exit_reason, stop_requested=self.stopped)
-        if ok:
-            logger.info("自动重进：%s（5-5b 只打一把，不重进）", text)
-        else:
-            logger.info("自动重进停下：%s", text)
-        return ok
+        """调度器真正退出、收尾做完之后调用；返回 True 表示正常打完并判出了结果。"""
+        try:
+            ok, text = judge_round(exit_reason, stop_requested=self.stopped)
+            if not ok:
+                logger.info("自动重进停下：%s", text)
+                if self.watcher.error is not None:
+                    logger.error("看血线程也出了问题：%s", self.watcher.error)
+                return False
+            logger.info("自动重进：%s，等结算画面判结果", text)
+            return self._wait_outcome()
+        finally:
+            self.watcher.stop()
+
+    def _wait_outcome(self) -> bool:
+        deadline = self._clock() + self._timeout_s
+        while True:
+            if self.stopped:
+                logger.info("自动重进停下：用户停止（等结算时）")
+                return False
+            if self.watcher.error is not None:
+                self.error = self.watcher.error
+                self.request_stop()
+                logger.error("自动重进停下：%s", self.error)
+                return False
+            now = self._clock()
+            got = self.watcher.ready(now)
+            if got is not None:
+                self.outcome = got
+                logger.info("自动重进：这一把结果：%s（5-5c 只打一把，不重进）", OUTCOME_TEXT[got])
+                return True
+            if now >= deadline:
+                self.outcome = "unreadable"
+                logger.info(
+                    "自动重进：这一把结果：读不准（%.0f 秒等不到稳定的结算画面）",
+                    self._timeout_s,
+                )
+                return True
+            self.stop_event.wait(self._poll_s)

@@ -183,6 +183,11 @@ class RoundTracker:
             if [r for _t, r in self._reads] == ["leak", "leak"]:
                 self.leaked = True
 
+    @property
+    def settle_since(self) -> float | None:
+        """认出结算（或保存代理弹窗）的时刻；之后又看到战斗画面会清空。"""
+        return self._settle_at
+
     def outcome(self) -> Outcome:
         """结算页上问：这一把算什么。"""
         if self.failed:

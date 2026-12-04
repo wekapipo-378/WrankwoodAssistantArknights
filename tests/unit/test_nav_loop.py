@@ -1,4 +1,4 @@
-"""步骤 5-5b：自动重进的循环外壳（只打一把）。"""
+"""步骤 5-5b / 5-5c：自动重进的循环外壳（只打一把）、看血线程判结果。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import pytest
 
 from waa.domain.axis import AxisDocument, AxisMeta
 from waa.engine import WaaRuntime
-from waa.engine.nav_loop import NavLoop, judge_round
+from waa.engine.nav_loop import NavLoop, RoundWatcher, capture_problem, judge_round
+from waa.perception.nav_detector import NavPage
 
 # ---- 判结果：只有「离开战斗」且没按停止才算正常打完 ----
 
@@ -51,11 +52,34 @@ def test_leave_and_stop_at_same_time_is_stop() -> None:
     assert "用户停止" in text
 
 
+class _FakeWatcher:
+    """假看血线程：``ready`` 直接给结果。"""
+
+    def __init__(self, outcome: str | None = "success", error: str | None = None) -> None:
+        self.calls: list[str] = []
+        self.error = error
+        self._outcome = outcome
+
+    def start(self) -> None:
+        self.calls.append("start")
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+
+    def ready(self, _now: float) -> str | None:
+        return self._outcome
+
+
+def _nav(watcher: Any = None, **k: Any) -> NavLoop:
+    return NavLoop(watcher if watcher is not None else _FakeWatcher(), poll_s=0.0, **k)
+
+
 def test_navloop_finish_round_logs(caplog: pytest.LogCaptureFixture) -> None:
-    nav = NavLoop()
+    nav = _nav()
     with caplog.at_level(logging.INFO):
         assert nav.finish_round("out_of_battle") is True
     assert "正常打完" in caplog.text
+    nav = _nav()
     nav.request_stop()
     assert nav.stopped
     with caplog.at_level(logging.INFO):
@@ -145,7 +169,7 @@ def test_is_running_covers_whole_shell(tmp_path: Path) -> None:
     t, gate = _alive_thread()
     sch = _FakeScheduler()
     sch.stop_event.set()  # 调度器因正常离开战斗已停
-    rt._run_thread, rt._scheduler, rt._nav_loop = t, sch, NavLoop()  # type: ignore[assignment]
+    rt._run_thread, rt._scheduler, rt._nav_loop = t, sch, _nav()  # type: ignore[assignment]
     assert rt.is_running is True  # 外壳还没结束
     rt._nav_loop.request_stop()  # type: ignore[union-attr]
     assert rt.is_running is False
@@ -166,7 +190,7 @@ def test_is_running_off_unchanged(tmp_path: Path) -> None:
 
 def test_stop_run_sets_loop_flag(tmp_path: Path) -> None:
     rt = _bare_runtime(tmp_path)
-    nav, sch = NavLoop(), _FakeScheduler()
+    nav, sch = _nav(), _FakeScheduler()
     rt._scheduler, rt._nav_loop = sch, nav  # type: ignore[assignment]
     rt.stop_run()
     assert nav.stopped
@@ -209,25 +233,272 @@ def _run_worker(
 
     monkeypatch.setattr(nav, "finish_round", spy)
     rt._run_worker(sch, object(), doc, 0, object(), None, nav)  # type: ignore[arg-type]
-    return order
+    order.append(f"error={rt._state_store.snapshot().error or '-'}")
+    return order[:-1] if order[-1] == "error=-" else order
 
 
 def test_worker_judges_after_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    nav = NavLoop()
+    watcher = _FakeWatcher("success")
+    nav = _nav(watcher)
     with caplog.at_level(logging.INFO):
         order = _run_worker(tmp_path, monkeypatch, _FakeWorkerScheduler("out_of_battle"), nav)
     assert order == ["finish", "judge"]
     assert "正常打完" in caplog.text
+    assert "成功" in caplog.text
+    assert watcher.calls == ["start", "stop"]  # 进图前就开始看，判完收掉
 
 
 def test_worker_stop_during_leave_is_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    nav = NavLoop()
+    nav = _nav()
     sch = _FakeWorkerScheduler("out_of_battle", stop_during=nav)
     with caplog.at_level(logging.INFO):
         _run_worker(tmp_path, monkeypatch, sch, nav)
     assert "正常打完" not in caplog.text
     assert "用户停止" in caplog.text
+
+
+def test_worker_reports_watcher_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    nav = _nav(_FakeWatcher(error="看血线程出错：boom"))
+    with caplog.at_level(logging.INFO):
+        order = _run_worker(tmp_path, monkeypatch, _FakeWorkerScheduler("out_of_battle"), nav)
+    assert order == ["finish", "judge", "error=看血线程出错：boom"]  # 网页上看得到红字
+    assert nav.stopped
+
+
+def test_runtime_on_builds_watcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, _calls = _runtime(tmp_path, monkeypatch)
+    (tmp_path / "nav_dev.json").write_text('{"auto_restart": true}', encoding="utf-8")
+
+    class _T:
+        code, name = "1-7", "暴君"
+
+    monkeypatch.setattr("waa.engine.runtime.check_auto_restart", lambda *_a, **_k: _T())
+    with pytest.raises(RuntimeError, match="已建调度器"):
+        rt.start_run()
+    assert rt._nav_loop is not None
+    assert isinstance(rt._nav_loop.watcher, RoundWatcher)
+
+
+# ---- 5-5c 看血：结算稳定 2 秒才判 ----
+
+
+def _hud(read: str) -> NavPage:
+    return NavPage("unknown", hud=read)  # type: ignore[arg-type]
+
+
+class _NoDetector:
+    def detect(self, _bgr: Any, **_k: Any) -> NavPage:
+        raise AssertionError("不该用到")
+
+
+def _watcher(pages: list[tuple[float, NavPage]]) -> RoundWatcher:
+    w = RoundWatcher(_NoDetector(), _GoodBus())  # type: ignore[arg-type]
+    for t, page in pages:
+        w.feed(page, t)
+    return w
+
+
+def test_clean_round_is_success_after_2s() -> None:
+    w = _watcher([(0.0, _hud("clean")), (0.3, _hud("clean")), (0.6, NavPage("settle"))])
+    assert w.ready(2.5) is None  # 结算才 1.9 秒，不判
+    assert w.ready(2.6) == "success"
+
+
+def test_leak_round_is_failed() -> None:
+    w = _watcher([(0.0, _hud("leak")), (0.3, _hud("leak")), (0.6, NavPage("settle"))])
+    assert w.ready(2.6) == "failed"
+
+
+def test_failed_page_is_failed_at_once() -> None:
+    w = _watcher([(0.0, _hud("clean")), (0.3, NavPage("failed")), (0.6, NavPage("failed"))])
+    assert w.ready(0.6) == "failed"
+
+
+def test_no_settle_keeps_waiting() -> None:
+    w = _watcher([(0.0, _hud("clean")), (0.3, _hud("clean")), (0.6, NavPage("unknown"))])
+    assert w.ready(30.0) is None
+
+
+def test_hud_flash_09s_restarts_count() -> None:
+    pages = [(0.0, _hud("clean")), (0.3, _hud("clean")), (0.6, NavPage("settle"))]
+    pages += [(1.0 + 0.3 * i, _hud("clean")) for i in range(4)]  # 闪回 0.9 秒
+    pages += [(2.2, NavPage("settle"))]
+    w = _watcher(pages)
+    assert w.ready(2.6) is None
+    assert w.ready(4.1) is None
+    assert w.ready(4.2) == "success"
+
+
+def test_hud_flash_015s_restarts_count() -> None:
+    pages = [(0.0, _hud("clean")), (0.3, _hud("clean")), (0.6, NavPage("settle"))]
+    pages += [(2.0, _hud("clean")), (2.15, NavPage("settle"))]  # 只闪了一帧
+    w = _watcher(pages)
+    assert w.ready(4.0) is None
+    assert w.ready(4.15) == "success"
+
+
+def test_flash_of_leak_makes_failed() -> None:
+    pages = [(0.0, _hud("clean")), (0.3, _hud("clean")), (0.6, NavPage("settle"))]
+    pages += [(1.0, _hud("leak")), (1.3, _hud("leak")), (1.6, NavPage("settle"))]
+    assert _watcher(pages).ready(3.6) == "failed"
+
+
+# ---- 5-5c 等结算：20 秒、按停止、线程出错 ----
+
+
+def _ticks(start: float = 0.0, step: float = 1.0) -> Any:
+    now = [start - step]
+
+    def clock() -> float:
+        now[0] += step
+        return now[0]
+
+    return clock
+
+
+def test_finish_round_prints_success(caplog: pytest.LogCaptureFixture) -> None:
+    w = _watcher([(0.0, _hud("clean")), (0.3, _hud("clean")), (0.6, NavPage("settle"))])
+    nav = _nav(w, clock=_ticks(1.0, 0.5))
+    with caplog.at_level(logging.INFO):
+        assert nav.finish_round("out_of_battle") is True
+    assert nav.outcome == "success"
+    assert "这一把结果：成功" in caplog.text
+
+
+def test_finish_round_prints_failed(caplog: pytest.LogCaptureFixture) -> None:
+    w = _watcher([(0.0, _hud("leak")), (0.3, _hud("leak")), (0.6, NavPage("settle"))])
+    nav = _nav(w, clock=_ticks(1.0, 0.5))
+    with caplog.at_level(logging.INFO):
+        assert nav.finish_round("out_of_battle") is True
+    assert nav.outcome == "failed"
+    assert "这一把结果：失败" in caplog.text
+
+
+def test_settle_never_comes_is_unreadable(caplog: pytest.LogCaptureFixture) -> None:
+    nav = _nav(_watcher([]), clock=_ticks())
+    with caplog.at_level(logging.INFO):
+        assert nav.finish_round("out_of_battle") is True
+    assert nav.outcome == "unreadable"
+    assert "读不准" in caplog.text
+    assert "20 秒" in caplog.text
+
+
+def test_stop_while_waiting_settle(caplog: pytest.LogCaptureFixture) -> None:
+    calls = [0]
+    nav: NavLoop
+
+    def clock() -> float:
+        calls[0] += 1
+        if calls[0] == 3:
+            nav.request_stop()
+        return float(calls[0])
+
+    nav = _nav(_watcher([]), clock=clock)
+    with caplog.at_level(logging.INFO):
+        assert nav.finish_round("out_of_battle") is False
+    assert nav.outcome is None
+    assert "用户停止" in caplog.text
+    assert "读不准" not in caplog.text
+
+
+def test_watcher_error_stops_and_reports(caplog: pytest.LogCaptureFixture) -> None:
+    w = _watcher([])
+    w.error = "看血线程出错：boom"
+    nav = _nav(w, clock=_ticks())
+    with caplog.at_level(logging.INFO):
+        assert nav.finish_round("out_of_battle") is False
+    assert nav.outcome is None
+    assert nav.error == "看血线程出错：boom"
+    assert nav.stopped
+    assert "boom" in caplog.text
+
+
+def test_abnormal_exit_skips_waiting() -> None:
+    watcher = _FakeWatcher()
+    nav = _nav(watcher, clock=_ticks())
+    assert nav.finish_round("user_stop") is False
+    assert nav.outcome is None
+    assert watcher.calls == ["stop"]
+
+
+# ---- 5-5c 看血线程本身：只看不点、出错就停 ----
+
+
+class _Pkt:
+    bgr = object()
+
+
+class _GoodBus:
+    error: BaseException | None = None
+    closed = False
+    running = True
+
+    def latest(self) -> Any:
+        return _Pkt()
+
+
+class _Pages:
+    def __init__(self, page: NavPage | None = None, exc: Exception | None = None) -> None:
+        self.page, self.exc, self.calls = page, exc, 0
+
+    def detect(self, _bgr: Any, *, ocr: Any = None) -> NavPage:
+        assert ocr is None  # 不 OCR
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        assert self.page is not None
+        return self.page
+
+
+def _wait_until(cond: Any) -> None:
+    for _ in range(200):
+        if cond():
+            return
+        threading.Event().wait(0.01)
+    raise AssertionError("等不到")
+
+
+def test_watcher_thread_looks_and_stops() -> None:
+    det = _Pages(NavPage("settle"))
+    w = RoundWatcher(det, _GoodBus(), period_s=0.01)  # type: ignore[arg-type]
+    w.start()
+    _wait_until(lambda: det.calls >= 3)
+    w.stop()
+    n = det.calls
+    threading.Event().wait(0.05)
+    assert det.calls == n  # 收掉后不再看
+    assert w.error is None
+
+
+def test_watcher_thread_error() -> None:
+    w = RoundWatcher(_Pages(exc=ValueError("boom")), _GoodBus(), period_s=0.01)  # type: ignore[arg-type]
+    w.start()
+    _wait_until(lambda: w.error is not None)
+    w.stop()
+    assert "看血线程出错" in str(w.error)
+    assert "boom" in str(w.error)
+
+
+def test_watcher_capture_broken() -> None:
+    bus = _GoodBus()
+    bus.running = False
+    det = _Pages(NavPage("settle"))
+    w = RoundWatcher(det, bus, period_s=0.01)  # type: ignore[arg-type]
+    w.start()
+    _wait_until(lambda: w.error is not None)
+    w.stop()
+    assert "抓屏断了" in str(w.error)
+    assert det.calls == 0  # 不拿旧图判断
+
+
+def test_capture_problem_moved() -> None:
+    assert capture_problem(_GoodBus()) is None  # type: ignore[arg-type]
+    bus = _GoodBus()
+    bus.error = OSError("x")
+    assert "抓屏出错" in str(capture_problem(bus))  # type: ignore[arg-type]

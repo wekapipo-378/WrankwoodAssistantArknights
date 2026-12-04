@@ -28,9 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path[:1]:
     sys.path.insert(0, str(ROOT))
 
-from tools.nav_dry_run import RUNS_DIR, STOP_HOTKEY, capture_problem, load_levels  # noqa: E402
+from tools.nav_dry_run import RUNS_DIR, STOP_HOTKEY, load_levels  # noqa: E402
 from tools.nav_look import HUD_TEXT  # noqa: E402
 from tools.nav_snap import SnapError, save_png, shot_name  # noqa: E402
+from waa.engine.nav_loop import capture_problem  # noqa: E402
 from waa.engine.nav_policy import (  # noqa: E402
     REF_H,
     REF_W,

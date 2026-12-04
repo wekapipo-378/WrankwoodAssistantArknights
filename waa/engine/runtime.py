@@ -39,6 +39,7 @@ from waa.perception import (
     StageDetector,
     clear_map_cache,
 )
+from waa.perception.nav_detector import NavDetector
 from waa.platform import (
     CaptureBus,
     GlobalHotkeyManager,
@@ -55,7 +56,7 @@ from waa.resources.manager import LEVELS_PATH, ResourceManager
 from .clock_pump import VALID_CLOCK_MODES, ClockPump
 from .event_bus import EventBus
 from .nav_config import NavConfigError, check_auto_restart, read_nav_config
-from .nav_loop import NavLoop
+from .nav_loop import NavLoop, RoundWatcher
 from .primitives import ActionPrimitives
 from .recorder import AxisRecorder
 from .scheduler import AxisScheduler
@@ -472,7 +473,9 @@ class WaaRuntime:
                 raise RuntimeError("未检测到游戏窗口，无法启动自动执行")
             doc, projector, hwnd = self._doc, self._current_projector, self._clock_pump.hwnd
 
-        nav = NavLoop() if self._check_nav_dev(doc, hwnd) else None
+        nav = None
+        if self._check_nav_dev(doc, hwnd):
+            nav = NavLoop(RoundWatcher(NavDetector(), bus))
         with self._lock:
             self._nav_loop = nav
         mode_str = str(clock_mode or doc.settings.clock_mode).strip().lower()
@@ -614,6 +617,8 @@ class WaaRuntime:
         with self._lock:
             axis_path = self._axis_path
         try:
+            if nav is not None:
+                nav.start_watch()  # 进图前就开始看：判成败要战斗结尾的血量
             try:
                 session_log_path = start_session_log(prefix="run")
             except Exception:
@@ -679,6 +684,8 @@ class WaaRuntime:
             if nav is not None:
                 # 调度器已退出、收尾已做完才判：结算前战斗 HUD 会闪回
                 nav.finish_round(scheduler.exit_reason)
+                if nav.error is not None:
+                    self._state_store.set_error(nav.error)
             snap = self._state_store.snapshot()
             logger.info(
                 "=== WAA run end | version=%s (%s) | phase=%s | axis=%s | error=%s ===",
