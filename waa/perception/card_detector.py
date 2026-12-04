@@ -44,7 +44,9 @@ STRIP_H = 180
 AVATAR_SCALES = tuple(round(0.60 + 0.04 * i, 2) for i in range(11))
 
 FLAG_TEMPLATE_PATH = os.path.join(bundle_root(), "waa", "resources", "BattleOpersFlag.png")
-FLAG_ROI = (35, 588, 1245, 18)  # x0, y0, w, h in 1280x720 bottom-aligned space
+# x0, y0, w, h in 1280x720 bottom-aligned space. 选中的卡整张上移，「C」标记从 y=592 升到 579
+# （实机 1920x1080，2026-12-04），所以上沿放到 570，不然选中的卡数不到、会去找别的卡。
+FLAG_ROI = (35, 570, 1245, 36)
 FLAG_THRESHOLD = 0.65
 OPER_CLICK_MOVE = (-45, 6, 75, 120)
 OPER_AVATAR_MOVE = (7, 32, 60, 60)
@@ -62,6 +64,9 @@ CARD_MATCH_SCALE = CARD_MATCH_SIZE / 60.0
 CARD_MATCH_THRESHOLD = 0.70
 CARD_MIN_MATCH = 0.70
 CARD_DIRECT_MATCH = 0.995
+# 找某个干员的卡：卡面和它头像的匹配分低于这个就不算。实机真卡 >= 0.938，别人的卡 <= 0.727
+# （伊内丝的卡对「芬」0.705）。核对只拿轴里的干员比，编队里其他人比不到，所以门槛要卡在中间。
+CARD_LOCATE_MIN_MATCH = 0.85
 LIVE_CACHE_BACKFILL_SCORE = 0.90
 CARD_CACHE_VERSION = 2
 
@@ -990,11 +995,14 @@ class CardDetector:
         with self._lock:
             if unit in self._custom_templates or unit in self._live_templates:
                 return
-        ax, ay, aw, ah = card["avatar"]
+        # 卡多了只是挤得更密（间距变小），头像本身不缩小（实机 12 张卡时官方模板仍是 40 配得最好），
+        # 所以固定剪标准大小 60x60；按间距缩成 54 会剪到局部，拿回去核对同一张卡也对不上。
+        ax, ay, _aw, _ah = card["avatar"]
+        side = AVATAR_CROP_SIZE[0]
         ax0 = max(0, int(round(ax)))
         ay0 = max(0, int(round(ay - y_offset)))
-        ax1 = min(strip_gray.shape[1], ax0 + max(8, int(round(aw))))
-        ay1 = min(strip_gray.shape[0], ay0 + max(8, int(round(ah))))
+        ax1 = min(strip_gray.shape[1], ax0 + side)
+        ay1 = min(strip_gray.shape[0], ay0 + side)
         crop = strip_gray[ay0:ay1, ax0:ax1]
         if crop.size == 0 or min(crop.shape[:2]) < 8:
             return
@@ -1040,7 +1048,7 @@ class CardDetector:
             best_score = scored[0][0] if scored else 0.0
             verify_templates: list[tuple[str, np.ndarray]] | None = None
             for score, card in scored[:2]:
-                if score < CARD_MIN_MATCH:
+                if score < CARD_LOCATE_MIN_MATCH:
                     break
                 if score < CARD_DIRECT_MATCH:
                     if verify_templates is None:

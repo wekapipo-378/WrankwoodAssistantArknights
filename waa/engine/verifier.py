@@ -37,7 +37,11 @@ def _unwrap_frame(obj: np.ndarray | FramePacket | None) -> np.ndarray | None:
 
 def _sanitize_filename_token(text: str | None) -> str:
     raw = str(text or "x")
-    cleaned = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "-_")) else "_" for ch in raw)
+    # 保留中文：以前中文名全变「_」，同一帧两个干员的失败截图互相覆盖（存图走 imencode+tofile，中文路径没问题）
+    cleaned = "".join(
+        ch if ((ch.isascii() and (ch.isalnum() or ch in "-_")) or "一" <= ch <= "鿿") else "_"
+        for ch in raw
+    )
     return cleaned or "x"
 
 

@@ -1096,9 +1096,10 @@ class ActionPrimitives:
         hybrid_sleep(0.2)
         exited = self._wait_bullet(False, 0.6)
         logger.warning(
-            "Action key %s (vk=0x%x) did not take effect; forced exit_bullet=%s",
-            label or vk,
-            vk,
+            "按了%s %d 次都没退出子弹时间：没生效（技能常见原因是还没转好），这一步算失败；"
+            "已点空白退出子弹时间=%s",
+            label or f"0x{vk:x}",
+            attempts,
             exited,
         )
         return False

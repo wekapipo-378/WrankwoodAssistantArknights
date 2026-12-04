@@ -1151,7 +1151,16 @@ class AxisScheduler:
         _tile_pos, view_front, view_side = self._resolve_action_views(action)
         primary_view = view_front if view_front is not None else view_side
         if primary_view is None:
-            logger.warning("Skill/retreat %s has no resolved tile coordinates", action.id)
+            what = "撤退" if action.kind == "retreat" else "技能"
+            if action.unit and not action.pos:
+                logger.warning(
+                    "%s %s：%s 不在场上（之前没部署成功，或已经撤退），不执行",
+                    what,
+                    action.id,
+                    action.unit,
+                )
+            else:
+                logger.warning("%s %s：位置 %s 在地图上找不到，不执行", what, action.id, action.pos)
             return False, None, False
 
         deployed_snapshot = self.state_store.deployed()

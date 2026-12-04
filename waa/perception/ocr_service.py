@@ -138,6 +138,39 @@ def _roi_is_similar(
     return math.isfinite(score) and score > threshold
 
 
+_NAME_EDGE_NOISE = re.compile(r"^[^0-9A-Za-z一-鿿]+|[^0-9A-Za-z一-鿿]+$")
+_LEVEL_ONLY = re.compile(r"[A-Za-z]?v?\d+", re.IGNORECASE)
+
+
+def _is_cjk(ch: str) -> bool:
+    return "一" <= ch <= "鿿"
+
+
+def panel_name(line: str) -> str | None:
+    """左侧面板的一行字像不像干员名；像就返回去掉两头杂点后的名字，不像返回 None。
+
+    实机（2026-12-04）Castle-3 面板读出「Castle-3」「wLV30」「法 抗 O」……以前带横杠数字的名字
+    一律扔掉，又把「法抗 0」读歪成的「氵去抗O」当名字，撤退防误撤因此挡下了 Castle-3。
+    - 去掉两头的标点杂点（「。。机械师」→ 机械师）；
+    - 汉字名不以数字结尾：含汉字又以数字（或像数字的 O、l）结尾的，是「法抗 0」「又 30」这类数值行；
+    - 不含汉字的：带 lv 的是等级行，「v90」「90」也是；其余接受（Castle-3、12F、THRM-EX）。
+    """
+    s = _NAME_EDGE_NOISE.sub("", _norm(line))
+    if not 2 <= len(s) <= 16:
+        return None
+    if s.lower() in _BAD_NAME_EXACT or any(k in s for k in _BAD_NAME_KEYWORDS):
+        return None
+    if not all(_is_cjk(ch) or ch.isalnum() or ch in "-.·" for ch in s):
+        return None
+    if not any(_is_cjk(ch) or ch.isalpha() for ch in s):
+        return None
+    if any(_is_cjk(ch) for ch in s):
+        return None if fix_ocr_digits(s)[-1].isdigit() else s
+    if "lv" in s.lower() or _LEVEL_ONLY.fullmatch(s):
+        return None
+    return s
+
+
 def parse_hud_lines(
     left_lines: Sequence[str],
     right_lines: Sequence[str],
@@ -161,13 +194,8 @@ def parse_hud_lines(
 
     name: str | None = None
     for line in left:
-        if (
-            2 <= len(line) <= 8
-            and line.lower() not in _BAD_NAME_EXACT
-            and not any(k in line for k in _BAD_NAME_KEYWORDS)
-            and all("\u4e00" <= ch <= "\u9fff" or ch.isalpha() for ch in line)
-        ):
-            name = line
+        name = panel_name(line)
+        if name is not None:
             break
 
     joined_left_digits = fix_ocr_digits("".join(left))
