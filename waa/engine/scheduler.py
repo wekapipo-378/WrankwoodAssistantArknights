@@ -49,6 +49,7 @@ FRAME_ROLLBACK_LIMIT: int = 120
 OUT_OF_BATTLE_STOP_S: float = 3.0
 SELECT_RETRIES: int = 3
 ACTION_SETTLE_S: float = 0.08
+DIRECTION_EXIT_WAIT_S: float = 0.3  # 调完方向等退出子弹时间的上限
 RETREAT_OCR_TIMEOUT_S: float = 0.4
 
 EXIT_REASON_TEXT: dict[str, str] = {
@@ -933,6 +934,7 @@ class AxisScheduler:
                         cards_before = prim_before
                 self.primitives.entry_cards_before = None
 
+            self.state_store.set_phase("部署：找卡")
             picked_in_hand = False
             entry = self.primitives.bullet_entry_card_screen
 
@@ -1061,11 +1063,14 @@ class AxisScheduler:
                     if self.current_frame() == frame:
                         continue
                     return False, None
-                hybrid_sleep(0.15)
+                # 松手后干员落地、子弹时间结束；看到结束就往下走（以前固定睡 0.15 秒）。
+                # 0.3 秒还没结束也照旧往下，由 settle_paused 处理，不加别的动作。
+                self.primitives._wait_bullet(False, DIRECTION_EXIT_WAIT_S)
             else:
                 hybrid_sleep(0.2)
 
             actual = self.current_frame()
+            self.state_store.set_phase("部署：退出子弹时间")
             if not self.primitives.settle_paused():
                 self.state_store.set_error("部署后退出子弹时间失败；已停止后续动作")
                 self._stop_with_reason("bullet_exit_failed")
@@ -1074,6 +1079,7 @@ class AxisScheduler:
             seq = self._clock_snap().pkt_seq
             self.state_store.wait_clock_seq(seq + 1, timeout_s=0.15)
 
+            self.state_store.set_phase("部署：确认卡已用掉")
             consumed = self.verifier.wait_target_card_consumed(
                 self.primitives.latest_bgr,
                 unit,
@@ -1229,6 +1235,7 @@ class AxisScheduler:
             and self.primitives.latest_bgr() is not None
         ):
             # Guard high-risk retreat against wrong-tile selection via lightweight left-panel OCR
+            self.state_store.set_phase("撤退：核对面板名字")
             try:
                 merged_ocr = self._sync_ocr_region("left", timeout=RETREAT_OCR_TIMEOUT_S)
             except Exception as exc:
@@ -1272,6 +1279,7 @@ class AxisScheduler:
         ok = self.primitives.send_action_key(vk, label=label)
         actual = self.current_frame()
 
+        self.state_store.set_phase(f"{action.kind}：收尾")
         if self.primitives.bullet_state() is True:
             self.primitives.settle_paused()
         elif self.primitives.is_running():

@@ -78,6 +78,16 @@ def _make_distinct_pattern(seed: int, size: int = 60) -> np.ndarray:
     return base
 
 
+def _cooling_tint(pat: np.ndarray) -> np.ndarray:
+    """Real redeploy-cooldown card: the whole avatar turns dark red (art only shows as brightness)."""
+    gray = cv2.cvtColor(pat, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    hsv = np.zeros_like(pat)
+    hsv[..., 0] = 2
+    hsv[..., 1] = 210
+    hsv[..., 2] = (40 + gray * 0.6).astype(np.uint8)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+
 def _make_sample_level() -> dict:
     width, height = 10, 7
     tiles = []
@@ -390,6 +400,8 @@ class TestCardDetector:
         frame[fy0 : fy0 + 12, fx0 : fx0 + 12] = (150, 150, 150)
         p0 = frame[fy0 : fy0 + fh, fx0 : fx0 + fw]
         p0[flag_mask] = cv2.cvtColor(flag_tpl, cv2.COLOR_GRAY2BGR)[flag_mask]
+        # Red/orange art along the card's bottom edge (伊内丝、克洛丝) is NOT a cooldown
+        frame[712:720, fx0 - 68 : fx0 - 68 + 114] = (10, 20, 150)
 
         # Card 1: dimmed grey insufficient-cost card (HSV-V mean < 100), no red bar
         fx1, fy1 = positions[1]
@@ -397,13 +409,14 @@ class TestCardDetector:
         p1 = frame[fy1 : fy1 + fh, fx1 : fx1 + fw]
         p1[flag_mask] = cv2.cvtColor(dim_flag, cv2.COLOR_GRAY2BGR)[flag_mask]
 
-        # Card 2: redeploy cooldown card with red CD bar along bottom edge y=712..720
+        # Card 2: redeploy cooldown card: the whole avatar is covered dark red
         fx2, fy2 = positions[2]
         frame[fy2 : fy2 + 12, fx2 : fx2 + 12] = (140, 140, 140)
         p2 = frame[fy2 : fy2 + fh, fx2 : fx2 + fw]
         p2[flag_mask] = cv2.cvtColor(flag_tpl, cv2.COLOR_GRAY2BGR)[flag_mask]
-        # Dark red BGR=(10, 20, 150) -> HSV approx (2, 238, 150), squarely inside H[0..20], S[100..255], V[0..180]
-        frame[712:720, fx2 - 68 : fx2 - 68 + 114] = (10, 20, 150)
+        ax2 = int(round(fx2 + OPER_CLICK_MOVE[0] + OPER_AVATAR_MOVE[0]))
+        ay2 = int(round(fy2 + OPER_CLICK_MOVE[1] + OPER_AVATAR_MOVE[1]))
+        frame[ay2 : ay2 + 60, ax2 : ax2 + 60] = _cooling_tint(_make_distinct_pattern(7, 60))
 
         frame.setflags(write=False)
 
@@ -445,9 +458,7 @@ class TestCardDetector:
             cy0 = fy + OPER_CLICK_MOVE[1]
             ax = int(round(cx0 + OPER_AVATAR_MOVE[0]))
             ay = int(round(cy0 + OPER_AVATAR_MOVE[1]))
-            frame[ay : ay + 60, ax : ax + 60] = pat
-            if cooling:
-                frame[712:720, fx - 68 : fx - 68 + 114] = (10, 20, 150)
+            frame[ay : ay + 60, ax : ax + 60] = _cooling_tint(pat) if cooling else pat
         frame.setflags(write=False)
 
         # Prepare an official avatar file for "官方干员" (120x120 where center 60x60 == pat_official)
@@ -480,7 +491,7 @@ class TestCardDetector:
         assert det.locate_operator_detail(frame, "不存在干员") is None
 
         # 3. cache_live_avatar enables locating a unit with no official art and reports available/cooling
-        det.cache_live_avatar("实机干员", pat_live)
+        det.cache_live_avatar("实机干员", _cooling_tint(pat_live))
         d_live = det.locate_operator_detail(frame, "实机干员")
         assert d_live is not None
         assert d_live["available"] is False

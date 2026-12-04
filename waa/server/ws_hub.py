@@ -119,6 +119,8 @@ class WsHub:
 
     def publish_event_threadsafe(self, evt: RuntimeEvent) -> None:
         """Schedule an event broadcast safely from any synchronous backend thread."""
+        if evt.kind == "phase":  # 阶段只进运行记录；网页已经从状态里拿阶段，不刷进事件栏
+            return
         loop = self._loop
         if not self._running or loop is None or loop.is_closed() or not self._clients:
             return

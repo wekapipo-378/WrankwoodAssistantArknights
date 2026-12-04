@@ -130,6 +130,7 @@ class WaaRuntime:
         self._lock = threading.RLock()
         self._event_bus = EventBus()
         self._state_store = BattleStateStore(initial_phase="idle")
+        self._wire_phase_events()
 
         self._card_detector = card_detector if card_detector is not None else CardDetector()
         self._stage_detector = stage_detector if stage_detector is not None else StageDetector()
@@ -179,6 +180,11 @@ class WaaRuntime:
     @property
     def event_bus(self) -> EventBus:
         return self._event_bus
+
+    def _wire_phase_events(self) -> None:
+        """阶段变化发成 ``phase`` 事件，写进 events.jsonl（带时间戳，量每一步耗时用）。"""
+        bus = self._event_bus
+        self._state_store.set_phase_listener(lambda phase: bus.publish("phase", phase=phase))
 
     @property
     def state_store(self) -> BattleStateStore:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
@@ -65,6 +65,7 @@ class BattleStateStore:
         self._results: dict[str, ActionRuntimeResult] = {}
         self._error: str = ""
         self._manual_paused: bool = False
+        self._phase_listener: Callable[[str], None] | None = None
 
     # ---- Atomic mutations ----
     def update_tick(self, hud: HudSnapshot, clock: ClockSnapshot) -> None:
@@ -78,9 +79,22 @@ class BattleStateStore:
         with self._lock:
             self._ocr = ocr
 
-    def set_phase(self, phase: str) -> None:
+    def set_phase_listener(self, listener: Callable[[str], None] | None) -> None:
+        """阶段（现在做哪一步）变了就通知一次，运行记录靠它量每一步花了多久。"""
         with self._lock:
-            self._phase = str(phase)
+            self._phase_listener = listener
+
+    def set_phase(self, phase: str) -> None:
+        text = str(phase)
+        with self._lock:
+            changed = text != self._phase
+            self._phase = text
+            listener = self._phase_listener
+        if changed and listener is not None:
+            try:
+                listener(text)
+            except Exception:  # 记录失败不能影响打轴
+                pass
 
     def set_selected_unit(self, unit: str | None) -> None:
         with self._lock:

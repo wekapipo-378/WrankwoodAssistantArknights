@@ -947,3 +947,32 @@ def test_ensure_speed_returns_as_soon_as_2x_shows() -> None:
     assert len(touch.events) == 1
     assert elapsed < 0.25
     assert prim.speed_override == 2
+
+
+def test_drag_direction_default_hold_is_short() -> None:
+    """⑤ 提速：方向只看往哪边划，终点停 0.05 秒就够（原来 0.15）。"""
+    import inspect
+
+    default = inspect.signature(ActionPrimitives.drag_direction).parameters["hold_end_s"].default
+    assert default == pytest.approx(0.05)
+
+
+def test_check_target_at_rightmost_looks_once_by_default() -> None:
+    """⑤ 提速：暂停中画面不变，看一次就够；看漏了只是多点一下卡，不会失败。"""
+
+    class _Verifier:
+        calls = 0
+
+        def target_at_rightmost(self, *_a: Any, **_kw: Any) -> bool:
+            _Verifier.calls += 1
+            return False
+
+    prim = ActionPrimitives(
+        touch=MockTouch(),
+        input_win32=MockInputWin32(),
+        verifier=_Verifier(),  # type: ignore[arg-type]
+        geometry=ViewportGeometry.from_16_9(1920, 1080),
+    )
+    prim.latest_bgr = lambda: np.zeros((1080, 1920, 3), np.uint8)  # type: ignore[method-assign]
+    assert prim._check_target_at_rightmost("芬") is False
+    assert _Verifier.calls == 1

@@ -599,7 +599,7 @@ class ActionPrimitives:
         self,
         unit: str,
         *,
-        tries: int = 3,
+        tries: int = 1,
         scope_units: Iterable[str] | None = None,
     ) -> bool:
         geom = self.geometry(refresh=False)
@@ -634,8 +634,10 @@ class ActionPrimitives:
                 pre_cnt = self.verifier.card_count(self.latest_bgr())
                 if pre_cnt is not None and pre_cnt > 0:
                     self.entry_cards_before = pre_cnt
+            # 暂停中画面不变，看一次就够（以前看 3 次、每次隔 0.08 秒，白花约 0.25 秒）；
+            # 看漏了只是后面多点一下卡，不影响成败。
             self.entry_card_is_target = self._check_target_at_rightmost(
-                str(action_unit), tries=3, scope_units=scope_units
+                str(action_unit), scope_units=scope_units
             )
         else:
             self.entry_card_is_target = False
@@ -944,7 +946,7 @@ class ActionPrimitives:
         tile_screen: tuple[int, int],
         direction: str | None,
         *,
-        hold_end_s: float = 0.15,
+        hold_end_s: float = 0.05,
     ) -> str:
         """Stage 2 deploy drag: swipe orientation from ``tile_screen``.
 

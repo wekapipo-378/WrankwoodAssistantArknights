@@ -54,10 +54,11 @@ STANDARD_FLAG_PITCH = 118.5
 CARD_AVATAR_SCALES = (0.70, 0.80, 0.90, 1.00)
 
 CARD_AVAILABLE_V_THRESHOLD = 100.0
-CARD_COOLING_HSV_LOW = np.array((0, 100, 0), dtype=np.uint8)
-CARD_COOLING_HSV_HIGH = np.array((20, 255, 180), dtype=np.uint8)
-CARD_COOLING_MIN_RATIO = 0.25
-CARD_COOLING_MIN_PIXELS = 120
+# 再部署冷却：整张卡盖一层暗红（中间是倒计时圈）。实机头像区红色占比：冷却卡 0.68~0.70，
+# 正常卡 ≤ 0.05（伊内丝、克洛丝这类红 / 橙立绘也一样）。以前只看卡底 8 像素，会被立绘骗。
+CARD_COOLING_HUE_MAX = 8  # 色相 0~8 或 172~179 算红
+CARD_COOLING_SAT_MIN = 150
+CARD_COOLING_MIN_RATIO = 0.40
 
 CARD_MATCH_SIZE = 40
 CARD_MATCH_SCALE = CARD_MATCH_SIZE / 60.0
@@ -271,35 +272,28 @@ def _check_card_available(
 
 def _check_card_cooling(
     strip_bgr: np.ndarray,
-    fx: float,
-    fy: float,
-    scale: float,
+    avatar: tuple[float, float, float, float],
     y_offset: int,
 ) -> bool:
-    """Return True if a red redeploy cooldown bar is present along the card's bottom edge."""
+    """Return True if the card's avatar is covered by the dark-red redeploy-cooldown overlay."""
     if strip_bgr.ndim == 2:
         return False
     sh, sw = strip_bgr.shape[:2]
-    x0 = max(0, min(sw - 1, int(round(fx - 68.0 * scale))))
-    x1 = max(x0 + 1, min(sw, int(round(fx - 68.0 * scale + 114.0 * scale))))
-    y_top_std = int(round(fy + 124.0 * scale - 8.0))
-    y_bot_std = min(STANDARD_SIZE[1], max(y_top_std + 8, int(round(fy + 124.0 * scale)) + 4))
-    y0 = max(0, min(sh - 1, min(y_top_std, STANDARD_SIZE[1] - 8) - y_offset))
-    y1 = max(y0 + 1, min(sh, y_bot_std - y_offset))
+    ax, ay, aw, ah = avatar
+    x0 = max(0, min(sw - 1, int(round(ax))))
+    y0 = max(0, min(sh - 1, int(round(ay)) - y_offset))
+    x1 = max(x0 + 1, min(sw, int(round(ax + aw))))
+    y1 = max(y0 + 1, min(sh, int(round(ay + ah)) - y_offset))
     patch = strip_bgr[y0:y1, x0:x1]
     if patch.size == 0:
         return False
     bgr = patch[:, :, :3] if patch.shape[2] == 4 else patch
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    red_mask = cv2.inRange(hsv, CARD_COOLING_HSV_LOW, CARD_COOLING_HSV_HIGH)
-    red_pixels = int(np.count_nonzero(red_mask))
-    total_pixels = int(patch.shape[0] * patch.shape[1])
-    if total_pixels <= 0:
-        return False
-    return (
-        red_pixels >= CARD_COOLING_MIN_PIXELS
-        or (red_pixels / float(total_pixels)) >= CARD_COOLING_MIN_RATIO
+    hsv = cv2.cvtColor(np.ascontiguousarray(bgr), cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    red = ((hue <= CARD_COOLING_HUE_MAX) | (hue >= 180 - CARD_COOLING_HUE_MAX)) & (
+        hsv[:, :, 1] >= CARD_COOLING_SAT_MIN
     )
+    return float(np.count_nonzero(red)) / float(red.size) >= CARD_COOLING_MIN_RATIO
 
 
 def _operator_cards_in_strip(
@@ -333,7 +327,7 @@ def _operator_cards_in_strip(
                 "scale": scale,
                 "flag_score": score,
                 "available": _check_card_available(strip_bgr, fx, fy, y_offset),
-                "cooling": _check_card_cooling(strip_bgr, fx, fy, scale, y_offset),
+                "cooling": _check_card_cooling(strip_bgr, (ax, ay, aw, ah), y_offset),
             }
         )
     return cards

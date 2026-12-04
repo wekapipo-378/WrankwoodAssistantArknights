@@ -2455,3 +2455,43 @@ def test_exit_reason_reset_on_next_run(monkeypatch: pytest.MonkeyPatch) -> None:
     _during_action(sched, lambda: None)
     sched.run(start_frame=300)
     assert sched.exit_reason == "finished"
+
+
+def test_deploy_after_direction_waits_for_bullet_exit_not_fixed_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """⑤ 提速：调完方向不再固定睡 0.15 秒，看到退出子弹时间就往下走（最多等 0.3 秒）。"""
+    sched, store, _bus, clk, _touch, _inp, prim = _exit_reason_sched(monkeypatch)
+    sched.doc.actions[:] = [
+        AxisAction(id="dep", frame=300, kind="deploy", unit="芬", pos="D4", dir="right")
+    ]
+    clk.set_state(bullet=True, store=store)
+    order: list[Any] = []
+    prim.drag_card_to_tile = lambda *a, **kw: "ok"  # type: ignore[method-assign]
+
+    def _dir(*_a: Any, **_kw: Any) -> str:
+        order.append("dir")
+        return "ok"
+
+    def _wait_bullet(want: bool, timeout_s: float = 0.6) -> bool:
+        order.append(("wait_bullet", want, timeout_s))
+        return True
+
+    def _settle() -> bool:
+        order.append("settle")
+        return False
+
+    prim.drag_direction = _dir  # type: ignore[method-assign]
+    prim._wait_bullet = _wait_bullet  # type: ignore[method-assign]
+    prim.settle_paused = _settle  # type: ignore[method-assign]
+
+    def _prepare(_action: Any, _target: int) -> bool:
+        prim.entry_card_is_target = True
+        prim.bullet_entry_card_screen = (1200, 648)
+        return True
+
+    sched._prepare_to_frame = _prepare  # type: ignore[method-assign]
+    sched.run(start_frame=300)
+    i = order.index("dir")
+    assert order[i + 1] == ("wait_bullet", False, 0.3)
+    assert order[i + 2] == "settle"
