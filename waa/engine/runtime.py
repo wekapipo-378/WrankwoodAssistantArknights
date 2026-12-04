@@ -55,6 +55,7 @@ from waa.resources.manager import LEVELS_PATH, ResourceManager
 from .clock_pump import VALID_CLOCK_MODES, ClockPump
 from .event_bus import EventBus
 from .nav_config import NavConfigError, check_auto_restart, read_nav_config
+from .nav_loop import NavLoop
 from .primitives import ActionPrimitives
 from .recorder import AxisRecorder
 from .scheduler import AxisScheduler
@@ -139,6 +140,7 @@ class WaaRuntime:
         self._current_projector: MapProjector | None = None
         self._scheduler: AxisScheduler | None = None
         self._run_thread: threading.Thread | None = None
+        self._nav_loop: NavLoop | None = None
         self._recorder: RunRecorder | None = None
         self._recorder_unsub: Any = None
         self._input_listener: LowLevelInputListener | None = input_listener
@@ -162,6 +164,13 @@ class WaaRuntime:
     @property
     def is_running(self) -> bool:
         with self._lock:
+            if self._nav_loop is not None:
+                # 自动重进：看循环自己的标志，覆盖打完到收尾结束的全程
+                return bool(
+                    self._run_thread is not None
+                    and self._run_thread.is_alive()
+                    and not self._nav_loop.stopped
+                )
             return bool(
                 self._run_thread is not None
                 and self._run_thread.is_alive()
@@ -463,17 +472,19 @@ class WaaRuntime:
                 raise RuntimeError("未检测到游戏窗口，无法启动自动执行")
             doc, projector, hwnd = self._doc, self._current_projector, self._clock_pump.hwnd
 
-        self._check_nav_dev(doc, hwnd)
+        nav = NavLoop() if self._check_nav_dev(doc, hwnd) else None
+        with self._lock:
+            self._nav_loop = nav
         mode_str = str(clock_mode or doc.settings.clock_mode).strip().lower()
         if mode_str not in VALID_CLOCK_MODES:
             raise ValueError(f"不支持的时钟模式：{mode_str!r}")
         scheduler, primitives, recorder, unsub = self._prepare_round(
-            doc, projector, hwnd, bus, mode_str, start_frame
+            doc, projector, hwnd, bus, mode_str, start_frame, leave_battle_is_normal=nav is not None
         )
 
         t = threading.Thread(
             target=self._run_worker,
-            args=(scheduler, primitives, doc, start_frame, recorder, unsub),
+            args=(scheduler, primitives, doc, start_frame, recorder, unsub, nav),
             name="waa-scheduler",
             daemon=True,
         )
@@ -486,12 +497,12 @@ class WaaRuntime:
             )
         t.start()
 
-    def _check_nav_dev(self, doc: AxisDocument, hwnd: int) -> None:
-        """读 out/nav_dev.json；自动重进开着但不合格就拒绝启动（5-5a 通过了也只记日志）。"""
+    def _check_nav_dev(self, doc: AxisDocument, hwnd: int) -> bool:
+        """读 out/nav_dev.json；自动重进开着但不合格就拒绝启动。返回是否开自动重进。"""
         try:
             cfg = read_nav_config(self._nav_dev_path)
             if cfg is None or not cfg.auto_restart:
-                return
+                return False
             from waa.perception.nav_detector import NavDetector
 
             target = check_auto_restart(
@@ -506,11 +517,12 @@ class WaaRuntime:
             logger.warning("自动重进不能启动：%s", exc)
             raise RuntimeError(f"自动重进不能启动：{exc}") from exc
         logger.info(
-            "自动重进配置通过：目标 %s %s，practice=%s（5-5a 还不循环，照常打一把）",
+            "自动重进配置通过：目标 %s %s，practice=%s（5-5b 只打一把，不重进）",
             target.code,
             target.name,
             cfg.practice,
         )
+        return True
 
     def _prepare_round(
         self,
@@ -520,6 +532,8 @@ class WaaRuntime:
         bus: CaptureBus,
         mode_str: str,
         start_frame: int | None,
+        *,
+        leave_battle_is_normal: bool = False,
     ) -> tuple[AxisScheduler, ActionPrimitives, RunRecorder, Any]:
         """准备新的一局：换时钟、建执行器、挂开局暂停，每次全部新建；顺序不能换。"""
         self._clock_pump.switch_clock(
@@ -558,6 +572,7 @@ class WaaRuntime:
             focus_window_fn=focus_window,
             advance_blind_fn=self._clock_pump.advance_blind,
             frame_offset_fn=lambda: self._clock_pump.frame_offset,
+            leave_battle_is_normal=leave_battle_is_normal,
         )
         self._clock_pump.set_entry_pause(
             doc.settings.entry_pause, on_pause=primitives.tap_entry_pause
@@ -593,6 +608,7 @@ class WaaRuntime:
         start_frame: int | None,
         recorder: RunRecorder,
         unsub: Any,
+        nav: NavLoop | None = None,
     ) -> None:
         session_log_path: str | None = None
         with self._lock:
@@ -660,6 +676,9 @@ class WaaRuntime:
             self._state_store.set_phase("异常停止")
         finally:
             self._finish_round(scheduler, recorder, unsub)
+            if nav is not None:
+                # 调度器已退出、收尾已做完才判：结算前战斗 HUD 会闪回
+                nav.finish_round(scheduler.exit_reason)
             snap = self._state_store.snapshot()
             logger.info(
                 "=== WAA run end | version=%s (%s) | phase=%s | axis=%s | error=%s ===",
@@ -845,7 +864,9 @@ class WaaRuntime:
 
     def stop_run(self) -> None:
         with self._lock:
-            scheduler, t = self._scheduler, self._run_thread
+            scheduler, t, nav = self._scheduler, self._run_thread, self._nav_loop
+        if nav is not None:
+            nav.request_stop()
         if scheduler is not None:
             scheduler.request_stop()
         if t is not None and t.is_alive() and threading.current_thread() is not t:
