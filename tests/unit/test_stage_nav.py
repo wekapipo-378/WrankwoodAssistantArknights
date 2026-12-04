@@ -1,0 +1,347 @@
+"""点击流程的测试：该点才点、最多点一次、出事就停。"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+import tools.nav_click as nc
+import waa.engine.stage_nav as sn
+from waa.engine.nav_policy import BLANK_POINT, Target
+from waa.engine.stage_nav import LeaveBattle, NavResult
+from waa.perception.nav_detector import DetailInfo, MapNode, NavDetector, NavPage
+
+SHOTS = Path(__file__).resolve().parents[2] / "out" / "nav_shots"
+T = Target("1-7", "暴君")
+PARK = (20, 1060)
+
+CLEAN = NavPage("unknown", hud="clean")
+LEAK = NavPage("unknown", hud="leak")
+BLIND = NavPage("unknown")
+FAILED = NavPage("failed")
+SETTLE = NavPage("settle")
+MAP = NavPage("map", nodes=(MapNode("1-7", 959, 338, 0.9, 0.9),))
+DETAIL = NavPage("detail", detail=DetailInfo("1-7", 0.9, "暴君", "normal", True, False))
+SQUAD = NavPage("squad", squad_mode="practice")
+
+
+class _Hands:
+    def __init__(self) -> None:
+        self.pos = (700, 500)
+        self.clicks: list[tuple[int, int]] = []
+        self.blocked: str | None = None
+        self.jerk_on_click = False
+
+    def problem(self) -> str | None:
+        return self.blocked
+
+    def mouse(self) -> tuple[int, int]:
+        return self.pos
+
+    def click(self, point: tuple[int, int]) -> tuple[int, int]:
+        self.clicks.append(point)
+        self.pos = (point[0] + 50, point[1]) if self.jerk_on_click else point
+        return point
+
+    def park(self) -> tuple[int, int]:
+        self.pos = PARK
+        return PARK
+
+
+class _Run:
+    def __init__(self) -> None:
+        self.hands = _Hands()
+        self.events: list[str] = []
+        self.nav = LeaveBattle(T, self.hands, on_event=lambda n, _d: self.events.append(n))
+        self.t = 0.0
+        self.result: NavResult | None = None
+
+    def play(self, page: NavPage, secs: float) -> _Run:
+        for _ in range(round(secs / 0.3)):
+            if self.result is not None:
+                break
+            self.result = self.nav.feed(page, self.t)
+            self.t += 0.3
+        return self
+
+    def code(self) -> str | None:
+        return None if self.result is None else self.result.code
+
+
+def _leaked() -> _Run:
+    return _Run().play(CLEAN, 3).play(LEAK, 3).play(BLIND, 0.9)
+
+
+# ---- 正常流程 -------------------------------------------------------------
+
+
+def test_leaked_win_clicks_settle_once_then_stops_on_map():
+    r = _leaked().play(SETTLE, 3).play(BLIND, 2).play(MAP, 2)
+    assert r.hands.clicks == [BLANK_POINT]
+    assert r.result is not None and r.result.ok and r.code() == "on_map"
+    assert r.events == ["in_round", "click", "left_page"]
+
+
+def test_failed_clicks_failed_then_settle():
+    r = _Run().play(CLEAN, 3).play(FAILED, 3).play(BLIND, 1.5)
+    r.play(SETTLE, 3).play(BLIND, 2).play(MAP, 2)
+    assert r.nav.clicked == ["失败页点空白", "结算页点空白"]
+    assert r.code() == "on_map"
+
+
+def test_success_never_clicks():
+    r = _Run().play(CLEAN, 3).play(BLIND, 1).play(SETTLE, 10)
+    assert r.hands.clicks == [] and r.code() == "success" and r.result.ok
+
+
+def test_battle_can_last_forever():
+    r = _Run().play(CLEAN, 600).play(BLIND, 120)
+    assert r.result is None and r.hands.clicks == []
+
+
+# ---- 不点 -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("page", [FAILED, SETTLE, MAP, DETAIL, SQUAD, BLIND])
+def test_nothing_happens_before_a_battle_is_seen(page):
+    r = _Run().play(page, 60)
+    assert r.result is None and r.hands.clicks == []
+
+
+def test_unreadable_result_stops_without_click():
+    r = _Run().play(CLEAN, 3).play(BLIND, 10).play(SETTLE, 10)
+    assert r.hands.clicks == [] and r.code() == "refused"
+
+
+@pytest.mark.parametrize(
+    ("page", "code"), [(MAP, "left_by_user"), (DETAIL, "unexpected_page"), (SQUAD, "unexpected_page")]
+)
+def test_menu_pages_right_after_battle_stop(page, code):
+    r = _leaked().play(page, 3)
+    assert r.hands.clicks == [] and r.code() == code
+
+
+def test_page_must_be_steady_before_click():
+    r = _leaked()
+    for _ in range(10):
+        r.play(SETTLE, 1.2).play(BLIND, 0.3)
+    assert r.hands.clicks == [] and r.result is None
+
+
+def test_moving_mouse_holds_the_click_until_it_rests():
+    r = _leaked()
+    for i in range(20):
+        r.hands.pos = (700 + 10 * i, 500)
+        r.play(SETTLE, 0.3)
+    assert r.hands.clicks == [] and r.result is None
+    r.play(SETTLE, 1.5)
+    assert r.hands.clicks == [BLANK_POINT]
+
+
+def test_blocked_hands_stop_without_click():
+    r = _leaked()
+    r.hands.blocked = "游戏不在前台"
+    r.play(SETTLE, 5)
+    assert r.hands.clicks == [] and r.code() == "not_ready" and "前台" in r.result.message
+
+
+# ---- 点完之后 -------------------------------------------------------------
+
+
+def test_no_reaction_is_not_clicked_again():
+    r = _leaked().play(SETTLE, 30)
+    assert r.hands.clicks == [BLANK_POINT] and r.code() == "no_reaction"
+
+
+def test_flicker_is_not_leaving():
+    r = _leaked().play(SETTLE, 3)
+    for _ in range(40):
+        r.play(BLIND, 0.3).play(SETTLE, 0.3)
+    assert len(r.hands.clicks) == 1 and r.code() == "no_reaction"
+
+
+def test_next_page_never_comes():
+    r = _leaked().play(SETTLE, 3).play(BLIND, 60)
+    assert len(r.hands.clicks) == 1 and r.code() == "next_page_timeout"
+
+
+def test_same_page_again_is_not_clicked_again():
+    r = _leaked().play(SETTLE, 3).play(BLIND, 2).play(SETTLE, 5)
+    assert len(r.hands.clicks) == 1 and r.code() == "again"
+
+
+def test_detail_after_settle_stops():
+    r = _leaked().play(SETTLE, 3).play(BLIND, 2).play(DETAIL, 2)
+    assert r.code() == "unexpected_page" and not r.result.ok
+
+
+def test_user_mouse_after_click_stops():
+    r = _leaked().play(SETTLE, 3)
+    assert r.hands.clicks and r.result is None
+    r.hands.pos = (400, 400)
+    r.play(BLIND, 0.3)
+    assert r.code() == "user_mouse"
+
+
+def test_user_mouse_during_click_stops():
+    r = _leaked()
+    r.hands.jerk_on_click = True
+    r.play(SETTLE, 5)
+    assert len(r.hands.clicks) == 1 and r.code() == "user_mouse"
+
+
+def test_mouse_parked_by_program_does_not_count_as_user():
+    r = _Run().play(CLEAN, 3).play(FAILED, 3).play(BLIND, 1.5).play(SETTLE, 4)
+    assert r.result is None and len(r.hands.clicks) == 2
+
+
+def test_only_the_two_blank_clicks_are_allowed():
+    assert sn.ALLOWED_ACTIONS == ("失败页点空白", "结算页点空白")
+
+
+def test_flow_has_no_real_input():
+    src = Path(sn.__file__).read_text(encoding="utf-8")
+    for word in ("input_win32", "touch", "SendInput", "SetCursorPos", "mouse_click", "press_key"):
+        assert word not in src
+
+
+# ---- 录像：假鼠标走一遍 ---------------------------------------------------
+
+
+# 录像里失败页不到 2 秒就被人点掉了，所以程序只来得及点结算页
+@pytest.mark.parametrize(
+    ("video", "start", "end", "clicked", "code"),
+    [
+        ("V1.mp4", 6.0, 17.3, ["结算页点空白"], None),
+        ("V1.mp4", 28.0, 44.4, ["结算页点空白"], "on_map"),
+        ("R5_DS-6.mp4", 44.0, 62.0, [], "success"),
+        ("R6_DS-6.mp4", 13.0, 33.0, ["结算页点空白"], None),
+    ],
+)
+def test_recordings(video, start, end, clicked, code):
+    path = SHOTS / video
+    if not path.is_file():
+        pytest.skip(f"没有录像 {video}")
+    det, r = NavDetector(), _Run()
+    cap = cv2.VideoCapture(str(path))
+    sec = start
+    while sec < end and r.result is None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * 60))
+        ok, frame = cap.read()
+        assert ok
+        r.play(det.detect(frame), 0.3)
+        sec += 0.3
+    cap.release()
+    assert len(r.nav.clicked) == len(r.hands.clicks)
+    assert (r.nav.clicked, r.code()) == (clicked, code)
+
+
+# ---- 验收工具 -------------------------------------------------------------
+
+
+def _win_hands(*, fg=True, size=(1920, 1080), stop=False):
+    log: list[tuple[str, int, int]] = []
+    event = threading.Event()
+    if stop:
+        event.set()
+    hands = nc.WinHands(
+        1,
+        event,
+        rect=lambda _h: (100, 50, *size),
+        foreground=lambda _h: fg,
+        click=lambda x, y: log.append(("click", x, y)),
+        move=lambda x, y: log.append(("move", x, y)),
+        cursor=lambda: (0, 0),
+        sleep=lambda s: log.append(("sleep", 0, int(s * 100))),
+    )
+    return hands, log
+
+
+def test_win_hands_maps_to_screen_and_parks_bottom_left():
+    hands, log = _win_hands()
+    assert hands.problem() is None
+    assert hands.click((1702, 68)) == (1802, 118)
+    assert hands.park() == (120, 1110)
+    assert log == [("click", 1802, 118), ("sleep", 0, 15), ("move", 120, 1110)]
+
+
+@pytest.mark.parametrize(
+    ("kw", "word"), [({"fg": False}, "前台"), ({"size": (1280, 720)}, "1280x720"), ({"stop": True}, "F8")]
+)
+def test_win_hands_refuses(kw, word):
+    hands, _log = _win_hands(**kw)
+    assert word in (hands.problem() or "")
+
+
+@pytest.fixture
+def levels(tmp_path) -> Path:
+    path = tmp_path / "levels.json"
+    data = [{"code": "1-7", "name": "暴君", "stageId": "main_01-07"}]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("code", "admin", "answer", "word"),
+    [
+        ("9-9", True, "yes", "目标关不能用"),
+        ("1-7", False, "yes", "管理员"),
+        ("1-7", True, "", "没有输入 yes"),
+        ("1-7", True, "y", "没有输入 yes"),
+    ],
+)
+def test_main_refuses_before_looking_for_the_game(
+    levels, monkeypatch, capsys, code, admin, answer, word
+):
+    monkeypatch.setattr(nc, "find_game_window", lambda: pytest.fail("不该找游戏"))
+    argv = [code, "--levels", str(levels)]
+    assert nc.main(argv, ask=lambda _p: answer, admin=lambda: admin) == 1
+    assert word in capsys.readouterr().out
+
+
+def test_recorder_saves_before_and_after_click(tmp_path, monkeypatch):
+    lines: list[str] = []
+    rec = nc.Recorder(tmp_path / "点", out=lines.append)
+    rec.frame = np.zeros((1080, 1920, 3), np.uint8)
+    monkeypatch.setattr(nc.time, "perf_counter", lambda: 10.0)
+    rec.event("click", {"action": "结算页点空白", "point": (1702, 68), "page": "settle"})
+    rec.tick(10.5)
+    rec.tick(11.1)
+    rec.tick(20.0)
+    rec.close()
+    text = (rec.run_dir / "log.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(x) for x in text.splitlines()]
+    assert [r["type"] for r in rows] == ["click", "after_click"]
+    assert all((rec.run_dir / r["shot"]).is_file() for r in rows)
+    assert "结算页点空白" in lines[0]
+
+
+class _Bus:
+    running, closed, error = True, False, None
+
+    def latest(self):
+        return None
+
+
+def test_run_live_stops_on_f8_and_dead_capture(tmp_path):
+    rec = nc.Recorder(tmp_path, out=lambda _s: None)
+    stop = threading.Event()
+    stop.set()
+    nav = LeaveBattle(T, _Hands())
+    assert nc.run_live(nav, NavDetector(), rec, _Bus(), stop).code == "stopped"
+    dead = _Bus()
+    dead.running = False
+    assert nc.run_live(nav, NavDetector(), rec, dead, threading.Event()).code == "capture"
+    rec.close()
+
+
+def test_tool_only_uses_mouse_click_and_set_cursor():
+    src = Path(nc.__file__).read_text(encoding="utf-8")
+    for word in ("touch", "Touch", "press_key", "key_down", "SendInput", "focus_window", "8765"):
+        assert word not in src
+    assert src.count("self._click(") == 1 and src.count("self._move(") == 1
