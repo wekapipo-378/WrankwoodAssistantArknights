@@ -58,7 +58,9 @@ from waa.resources.manager import LEVELS_PATH, ResourceManager
 from .clock_pump import VALID_CLOCK_MODES, ClockPump
 from .event_bus import EventBus
 from .nav_config import NavConfigError, check_auto_restart, read_nav_config
-from .nav_loop import NavLoop, RoundWatcher
+from .nav_hands import WinHands
+from .nav_loop import NavLoop, RoundWatcher, capture_problem, start_from_squad
+from .nav_policy import Target
 from .primitives import ActionPrimitives
 from .recorder import AxisRecorder
 from .scheduler import AxisScheduler
@@ -536,8 +538,11 @@ class WaaRuntime:
             doc, projector, hwnd = self._doc, self._current_projector, self._clock_pump.hwnd
 
         nav = None
-        if self._check_nav_dev(doc, hwnd):
-            nav = NavLoop(RoundWatcher(NavDetector(), bus), stage_code=doc.meta.stage_code)
+        target = self._check_nav_dev(doc, hwnd)
+        if target is not None:
+            nav = NavLoop(
+                RoundWatcher(NavDetector(), bus), stage_code=doc.meta.stage_code, target=target
+            )
         with self._lock:
             self._nav_loop = nav
         mode_str = str(clock_mode or doc.settings.clock_mode).strip().lower()
@@ -562,12 +567,12 @@ class WaaRuntime:
             )
         t.start()
 
-    def _check_nav_dev(self, doc: AxisDocument, hwnd: int) -> bool:
-        """读 out/nav_dev.json；自动重进开着但不合格就拒绝启动。返回是否开自动重进。"""
+    def _check_nav_dev(self, doc: AxisDocument, hwnd: int) -> Target | None:
+        """读 out/nav_dev.json；自动重进开着但不合格就拒绝启动。开着返回目标关，关着返回 None。"""
         try:
             cfg = read_nav_config(self._nav_dev_path)
             if cfg is None or not cfg.auto_restart:
-                return False
+                return None
             from waa.perception.nav_detector import NavDetector
 
             target = check_auto_restart(
@@ -589,7 +594,7 @@ class WaaRuntime:
             target.name,
             cfg.practice,
         )
-        return True
+        return target
 
     def _prepare_round(
         self,
@@ -706,7 +711,11 @@ class WaaRuntime:
                     nav.request_stop(problem)
                     return
             with HighResTimer(1):
-                if start_frame is None and not self._state_store.clock().in_battle:
+                if nav is not None and start_frame is None:
+                    # 自动重进只能从蓝色演习编队开始，不靠战斗识别判断在不在战斗中
+                    if not self._start_from_squad(scheduler, doc, nav):
+                        return
+                elif start_frame is None and not self._state_store.clock().in_battle:
                     if not self._enter_battle_from_squad(scheduler, primitives):
                         return
                 if scheduler.stop_event.is_set():
@@ -776,6 +785,66 @@ class WaaRuntime:
                 stop_session_log()
             except Exception:
                 logger.debug("stop_session_log failed", exc_info=True)
+
+    def _start_from_squad(self, scheduler: AxisScheduler, doc: AxisDocument, nav: NavLoop) -> bool:
+        """自动重进：蓝色演习编队点 1 下开始行动，看到开局帧才返回 True。"""
+        pump = self._clock_pump
+        bus = pump.capture_bus
+        detector = NavDetector()
+        hands = WinHands(
+            pump.hwnd,
+            nav.stop_event,
+            stop_text="自动重进已停",
+            click=self._input.mouse_click,  # 过 F8 闸门
+            move=self._input.set_cursor,
+        )
+
+        def look() -> Any:
+            pkt = bus.latest() if bus is not None else None
+            return None if pkt is None or pkt.bgr is None else detector.detect(pkt.bgr)
+
+        def arm() -> None:
+            prev_frame = pump.arm_new_battle()
+            logger.info("编队界面进新的一局：帧号归零（归零前 %d）", prev_frame)
+            stale_count = len(self._state_store.deployed())
+            self._state_store.set_deployed([])
+            logger.info("清空上一把的部署列表（%d 个）", stale_count)
+
+        def ep_state() -> str | None:
+            ep = pump.entry_pause
+            return None if ep is None else ep.state
+
+        assert nav.target is not None
+        self._state_store.set_phase("自动重进：编队点开始行动")
+        result = start_from_squad(
+            nav.target,
+            hands,
+            focus=lambda: None
+            if is_foreground(pump.hwnd) or focus_window(pump.hwnd)
+            else "切不到游戏窗口（游戏没法切到前台）",
+            look=look,
+            capture=lambda: "没有抓屏" if bus is None else capture_problem(bus),
+            stopped=lambda: nav.stopped or scheduler.stop_event.is_set(),
+            entry_pause_wanted=doc.settings.entry_pause.enabled,
+            entry_pause_state=ep_state,
+            in_battle=lambda: self._state_store.clock().in_battle,
+            arm=arm,
+            start_state=lambda: pump.battle_start_state,
+            disarm=lambda: pump.set_entry_pause(None),
+            on_event=lambda name, data: logger.info("自动重进进图：%s %s", name, data),
+            sleep=hybrid_sleep,  # 和老进图一样，点完 5 毫秒查一次开局帧
+        )
+        if result.ok:
+            logger.info("自动重进进图：%s", result.message)
+            return True
+        if not nav.stopped and not scheduler.stop_event.is_set():
+            msg = f"自动重进进图失败：{result.message}"
+            logger.error(msg)
+            self._state_store.set_error(msg)
+            self._state_store.set_phase("进图失败")
+            self._event_bus.publish("enter_battle_failed", reason=result.code, message=msg)
+        nav.request_stop(f"进图失败：{result.message}")
+        return False
 
     def _wait_battle_start(self, scheduler: AxisScheduler, *, timeout_s: float = 4.0) -> bool:
         """从编队进新局：等到开局帧才允许执行轴；没等到就停下报错（帧号不可信）。"""

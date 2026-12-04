@@ -12,8 +12,9 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from .nav_policy import Outcome, RoundTracker
+from .nav_policy import Outcome, RoundTracker, Target
 from .scheduler import EXIT_REASON_TEXT
+from .stage_nav import MOUSE_TOLERANCE_PX, NavHands, NavResult, StartBattle
 
 if TYPE_CHECKING:
     from waa.perception.nav_detector import NavDetector, NavPage
@@ -24,6 +25,10 @@ logger = logging.getLogger(__name__)
 WATCH_PERIOD_S = 0.3  # 看血线程多久看一次
 SETTLE_STABLE_S = 2.0  # 结算页出现后这么久没再闪回战斗画面才判
 SETTLE_TIMEOUT_S = 20.0  # 收尾做完后这么久等不到稳定的结算 = 读不准
+ICON_WAIT_S = 0.5  # 开局暂停从 IDLE 变成 ICON 最多等这么久
+START_FRAME_WAIT_S = 15.0  # 点完开始行动最多等这么久看到开局帧
+LOOK_PERIOD_S = 0.1  # 编队页多久看一次
+START_POLL_S = 0.005  # 点完多久查一次开局帧：和老进图一样快，晚了轴的第一个动作会晚帧
 OUTCOME_TEXT: dict[str, str] = {
     "success": "成功（没扣血）",
     "failed": "失败",
@@ -133,6 +138,7 @@ class NavLoop:
         watcher: RoundWatcher,
         *,
         stage_code: str,
+        target: Target | None = None,
         clock: Callable[[], float] = time.perf_counter,
         poll_s: float = 0.1,
         timeout_s: float = SETTLE_TIMEOUT_S,
@@ -140,6 +146,7 @@ class NavLoop:
         self.stop_event = threading.Event()
         self.stop_reason: str | None = None  # 第一次停的原因；网页停止 = 「用户停止」
         self.stage_code = stage_code.strip()  # 启动时的关卡，中途换了就停
+        self.target = target  # 配置检查认出的目标关，编队页点开始行动时用
         self._battle = threading.Event()  # 战斗中：进到战斗画面起，到调度器退出
         self.watcher = watcher
         self.outcome: Outcome | None = None
@@ -218,3 +225,113 @@ class NavLoop:
                 )
                 return True
             self.stop_event.wait(self._poll_s)
+
+
+def start_from_squad(
+    target: Target,
+    hands: NavHands,
+    *,
+    focus: Callable[[], str | None],
+    look: Callable[[], NavPage | None],
+    capture: Callable[[], str | None],
+    stopped: Callable[[], bool],
+    entry_pause_wanted: bool,
+    entry_pause_state: Callable[[], str | None],
+    in_battle: Callable[[], bool],
+    arm: Callable[[], None],
+    start_state: Callable[[], str],
+    disarm: Callable[[], None],
+    on_event: Callable[[str, dict[str, Any]], None] = lambda _name, _data: None,
+    clock: Callable[[], float] = time.perf_counter,
+    sleep: Callable[[float], None] = time.sleep,
+) -> NavResult:
+    """自动重进从蓝色演习编队进图：只点 1 下，看到开局帧才算进图成功。
+
+    进来之前调度器、开局暂停已经准备好（``_prepare_round``）。顺序见
+    ``docs/stage_nav_plan.md`` 第 7 节：先把游戏切到前台一次（和老进图一样）→ 等开局暂停变成 ICON → 点前再认编队、归零、
+    清部署 → 点 1 下 → 最多 15 秒等开局帧。不用战斗识别 ``in_battle`` 判断进没进图。
+    点完出问题先撤开局暂停（免得 Esc 按到别的窗口）再停。
+
+    ``focus``：把游戏切到前台，切不过去返回原因。``look``：最新画面认出来的结果，还没有画面返回 None；``capture``：抓屏断了的原因。
+    ``entry_pause_state``：开局暂停的状态，没挂上返回 None。
+    ``arm``：帧号归零、清部署列表；``start_state``：``ClockPump.battle_start_state``。
+    """
+
+    def fail(code: str, message: str) -> NavResult:
+        return NavResult(False, code, message)
+
+    problem = focus()  # 网页点「开始运行」时前台是浏览器
+    if problem is not None:
+        return fail("focus_failed", f"{problem}，没有点开始行动")
+    if entry_pause_wanted:
+        if entry_pause_state() is None:
+            return fail("entry_pause_not_armed", "勾了开局暂停却没挂上，没有点开始行动")
+        deadline = clock() + ICON_WAIT_S
+        while entry_pause_state() != "ICON":
+            if stopped():
+                return fail("stopped", "自动重进已停，没有点开始行动")
+            if clock() >= deadline:
+                return fail(
+                    "entry_pause_no_icon",
+                    f"开局暂停 {ICON_WAIT_S} 秒内没进入等开局的状态，没有点开始行动",
+                )
+            sleep(0.02)
+
+    def before_click() -> str | None:
+        if stopped():
+            return "自动重进已停"
+        if entry_pause_wanted and entry_pause_state() != "ICON":
+            return "开局暂停不在等开局的状态"
+        if in_battle():
+            return "战斗识别认为已经在战斗中"
+        arm()
+        return None
+
+    flow = StartBattle(target, hands, before_click=before_click, on_event=on_event)
+    while not flow.clicked:
+        if stopped():
+            return fail("stopped", "自动重进已停，没有点开始行动")
+        problem = capture()
+        if problem is not None:
+            return fail("capture", problem)
+        page = look()
+        if page is not None:
+            result = flow.feed(page, clock())
+            if result is not None:
+                if flow.clicked:
+                    disarm()
+                return result
+        if not flow.clicked:
+            sleep(LOOK_PERIOD_S)
+
+    rest = hands.mouse()
+    deadline = clock() + START_FRAME_WAIT_S
+    while True:
+        state = start_state()
+        if state == "started":
+            return NavResult(True, "battle_start", "看到开局帧，进图成功")
+        problem = hands.problem()
+        mouse = hands.mouse()
+        if stopped():
+            result = fail("stopped", "点了开始行动之后自动重进停下")
+        elif problem is not None:
+            result = fail("not_ready", f"点了开始行动之后停止：{problem}")
+        elif any(abs(a - b) > MOUSE_TOLERANCE_PX for a, b in zip(mouse, rest, strict=True)):
+            result = fail("user_mouse", "点了开始行动之后鼠标被动了，已停止")
+        elif (problem := capture()) is not None:
+            result = fail("capture", problem)
+        elif state == "missed":
+            result = fail(
+                "battle_start_missed",
+                "没看到开局帧（倍速键跳亮），帧号不可信，已停止，没有执行任何动作",
+            )
+        elif clock() >= deadline:
+            result = fail(
+                "start_timeout",
+                f"点了开始行动 {START_FRAME_WAIT_S:.0f} 秒没看到开局帧，已停止",
+            )
+        else:
+            sleep(START_POLL_S)
+            continue
+        disarm()
+        return result

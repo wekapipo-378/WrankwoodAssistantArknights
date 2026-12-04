@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from pathlib import Path
@@ -910,3 +911,322 @@ def test_runtime_nav_remembers_stage(tmp_path: Path, monkeypatch: pytest.MonkeyP
         rt.start_run()
     assert rt._nav_loop is not None
     assert rt._nav_loop.stage_code == "1-7"
+
+
+# ---- 5-5g：自动重进从编队进图走新流程 ----
+
+from waa.engine.nav_loop import start_from_squad  # noqa: E402
+from waa.engine.nav_policy import Target  # noqa: E402
+
+SQUAD = NavPage("squad", squad_mode="practice")
+ORANGE = NavPage("squad", squad_mode="normal")
+
+
+class _Squad:
+    """假的编队页、开局暂停、开局帧：时间由 sleep 推进。"""
+
+    def __init__(self, page: NavPage = SQUAD) -> None:
+        self.t = 0.0
+        self.page = page
+        self.log: list[str] = []
+        self.pos = (700, 500)
+        self.clicks: list[tuple[int, int]] = []
+        self.blocked: str | None = None
+        self.ep: str | None = "IDLE"
+        self.icon_at: float | None = 0.1  # 什么时候变成 ICON
+        self.hud_battle = False
+        self.start_at: float | None = None  # 点完多久看到开局帧
+        self.missed_at: float | None = None
+        self.state = "none"
+        self.stop = False
+        self.after_click: Any = None
+        self.capture: str | None = None
+        self.focus_ok = True
+
+    def focus(self) -> str | None:
+        self.log.append("focus")
+        return None if self.focus_ok else "切不到游戏窗口"
+
+    # 鼠标
+    def problem(self) -> str | None:
+        return self.blocked
+
+    def mouse(self) -> tuple[int, int]:
+        return self.pos
+
+    def click(self, point: tuple[int, int]) -> tuple[int, int]:
+        self.clicks.append(point)
+        self.log.append("click")
+        self.pos = point
+        self.click_t = self.t
+        if self.after_click is not None:
+            self.after_click(self)
+        return point
+
+    def park(self) -> tuple[int, int]:
+        self.pos = (20, 1060)
+        return self.pos
+
+    # 其它
+    def sleep(self, s: float) -> None:
+        self.t += s
+        if self.ep == "IDLE" and self.icon_at is not None and self.t >= self.icon_at:
+            self.ep = "ICON"
+        if self.clicks and self.state == "waiting":
+            dt = self.t - self.click_t
+            if self.start_at is not None and dt >= self.start_at:
+                self.state = "started"
+            elif self.missed_at is not None and dt >= self.missed_at:
+                self.state = "missed"
+
+    def arm(self) -> None:
+        self.log.append("arm")
+        self.state = "waiting"
+
+    def disarm(self) -> None:
+        self.log.append("disarm")
+        self.ep = None
+
+    def run(self, *, wanted: bool = True) -> Any:
+        return start_from_squad(
+            Target("1-7", "暴君"),
+            self,
+            focus=self.focus,
+            look=lambda: self.page,
+            capture=lambda: self.capture,
+            stopped=lambda: self.stop,
+            entry_pause_wanted=wanted,
+            entry_pause_state=lambda: self.ep,
+            in_battle=lambda: self.hud_battle,
+            arm=self.arm,
+            start_state=lambda: self.state,
+            disarm=self.disarm,
+            clock=lambda: self.t,
+            sleep=self.sleep,
+        )
+
+
+def test_squad_start_clicks_once_after_arm() -> None:
+    s = _Squad()
+    s.start_at = 6.0
+    r = s.run()
+    assert r.ok and r.code == "battle_start"
+    assert s.log == ["focus", "arm", "click"]  # 先切前台；点前才归零、清部署；点完不撤
+    assert len(s.clicks) == 1
+
+
+def test_squad_start_without_entry_pause_skips_icon_wait() -> None:
+    s = _Squad()
+    s.ep, s.icon_at, s.start_at = None, None, 6.0
+    assert s.run(wanted=False).ok
+    assert len(s.clicks) == 1
+
+
+def test_entry_pause_not_armed_no_click() -> None:
+    s = _Squad()
+    s.ep = None
+    r = s.run()
+    assert r.code == "entry_pause_not_armed"
+    assert s.clicks == [] and "arm" not in s.log
+
+
+def test_entry_pause_no_icon_in_05s_no_click() -> None:
+    s = _Squad()
+    s.icon_at = 0.6
+    r = s.run()
+    assert r.code == "entry_pause_no_icon"
+    assert s.clicks == [] and s.t < 1.0
+
+
+def test_orange_squad_no_click() -> None:
+    s = _Squad(ORANGE)
+    r = s.run()
+    assert not r.ok
+    assert s.clicks == [] and "arm" not in s.log
+
+
+def test_hud_thinks_in_battle_no_click() -> None:
+    s = _Squad()
+    s.hud_battle = True
+    r = s.run()
+    assert not r.ok and "战斗" in r.message
+    assert s.clicks == [] and "arm" not in s.log
+
+
+def test_not_on_squad_no_click() -> None:
+    s = _Squad(NavPage("map"))
+    r = s.run()
+    assert not r.ok
+    assert s.clicks == []
+
+
+def test_stop_before_click_no_click() -> None:
+    s = _Squad()
+    s.stop = True
+    r = s.run()
+    assert r.code == "stopped"
+    assert s.clicks == []
+
+
+def test_capture_broken_no_click() -> None:
+    s = _Squad()
+    s.capture = "抓屏断了"
+    r = s.run()
+    assert r.code == "capture"
+    assert s.clicks == []
+
+
+def test_lost_foreground_after_click_disarms() -> None:
+    s = _Squad()
+
+    def lose(sq: _Squad) -> None:
+        sq.blocked = "游戏不在前台"
+
+    s.after_click = lose
+    r = s.run()
+    assert not r.ok and "前台" in r.message
+    assert s.log == ["focus", "arm", "click", "disarm"]
+
+
+def test_mouse_moved_after_click_disarms() -> None:
+    s = _Squad()
+    s.start_at = 6.0
+    orig = s.sleep
+
+    def jerk(dt: float) -> None:
+        orig(dt)
+        if s.clicks and s.t - s.click_t > 1.0:
+            s.pos = (900, 900)
+
+    s.sleep = jerk  # type: ignore[method-assign]
+    r = s.run()
+    assert r.code == "user_mouse"
+    assert s.log == ["focus", "arm", "click", "disarm"]
+
+
+def test_start_frame_missed_disarms() -> None:
+    s = _Squad()
+    s.missed_at = 5.0
+    r = s.run()
+    assert r.code == "battle_start_missed"
+    assert s.log == ["focus", "arm", "click", "disarm"]
+
+
+def test_no_start_frame_in_15s_times_out() -> None:
+    s = _Squad()
+    r = s.run()
+    assert r.code == "start_timeout"
+    assert s.log == ["focus", "arm", "click", "disarm"]
+    assert 15.0 <= s.t - s.click_t < 15.5
+
+
+def test_stop_after_click_disarms() -> None:
+    s = _Squad()
+
+    def stop(sq: _Squad) -> None:
+        sq.stop = True
+
+    s.after_click = stop
+    r = s.run()
+    assert r.code == "stopped"
+    assert s.log == ["focus", "arm", "click", "disarm"]
+
+
+# ---- runtime 接线：自动重进开着时从编队进图只走新流程 ----
+
+
+def _nav_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: Any, *, in_battle: bool = False
+) -> tuple[NavLoop, _FakeWorkerScheduler, list[str]]:
+    from waa.engine.stage_nav import NavResult
+
+    rt = _bare_runtime(tmp_path)
+    nav = _nav(_FakeWatcher("success"), target=Target("1-7", "暴君"))
+    sch = _FakeWorkerScheduler("out_of_battle")
+    ran: list[str] = []
+    orig_run = sch.run
+
+    def run(**k: Any) -> dict[str, Any]:
+        ran.append("run")
+        return orig_run(**k)
+
+    sch.run = run  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        rt, "_enter_battle_from_squad", lambda *_a, **_k: ran.append("old") or True
+    )
+    monkeypatch.setattr(
+        "waa.engine.runtime.start_from_squad",
+        lambda *_a, **_k: ran.append("new") or NavResult(*result),
+    )
+    monkeypatch.setattr(rt, "_wait_battle_start", lambda *_a, **_k: True)
+    monkeypatch.setattr(rt, "_finish_round", lambda *_a: None)
+    monkeypatch.setattr("waa.engine.runtime.start_session_log", lambda **_k: None)
+    monkeypatch.setattr("waa.engine.runtime.stop_session_log", lambda: None)
+    clk = dataclasses.replace(rt._state_store.clock(), in_battle=in_battle)
+    monkeypatch.setattr(rt._state_store, "clock", lambda: clk)
+    doc = AxisDocument(meta=AxisMeta(name="t", stage_code="1-7"))
+    doc.settings.entry_pause.enabled = False
+    doc.settings.end_pause = False
+    rt._run_worker(sch, object(), doc, None, object(), None, nav)  # type: ignore[arg-type]
+    ran.append(f"error={rt._state_store.snapshot().error or '-'}")
+    return nav, sch, ran
+
+
+def test_nav_worker_uses_new_squad_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _nav_, _sch, ran = _nav_worker(tmp_path, monkeypatch, (True, "battle_start", "进图成功"))
+    assert ran == ["new", "run", "error=-"]  # 不走老进图
+
+
+def test_nav_worker_squad_fail_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    nav, _sch, ran = _nav_worker(
+        tmp_path, monkeypatch, (False, "start_timeout", "15 秒没看到开局帧")
+    )
+    assert ran[:1] == ["new"] and "run" not in ran
+    assert "15 秒没看到开局帧" in ran[-1]
+    assert nav.stopped and "15 秒没看到开局帧" in (nav.stop_reason or "")
+
+
+def test_nav_worker_in_battle_still_goes_squad_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """自动重进只能从编队页开始：战斗识别说在战斗中也不直接打轴。"""
+    _nav_, _sch, ran = _nav_worker(
+        tmp_path, monkeypatch, (False, "unexpected_battle", "正在战斗中，已停止"), in_battle=True
+    )
+    assert ran[:1] == ["new"] and "run" not in ran
+
+
+def test_runtime_on_keeps_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, _calls = _runtime(tmp_path, monkeypatch)
+    (tmp_path / "nav_dev.json").write_text('{"auto_restart": true}', encoding="utf-8")
+    monkeypatch.setattr(
+        "waa.engine.runtime.check_auto_restart", lambda *_a, **_k: Target("1-7", "暴君")
+    )
+    with pytest.raises(RuntimeError, match="已建调度器"):
+        rt.start_run()
+    assert rt._nav_loop is not None and rt._nav_loop.target == Target("1-7", "暴君")
+
+
+def test_focus_fails_no_click() -> None:
+    s = _Squad()
+    s.focus_ok = False
+    r = s.run()
+    assert r.code == "focus_failed" and "切不到游戏窗口" in r.message
+    assert s.log == ["focus"] and s.clicks == []
+
+
+def test_after_click_polls_start_frame_fast() -> None:
+    """点完查开局帧要和老进图一样快（5 毫秒），晚一点轴的第一个动作就会晚帧。"""
+    s = _Squad()
+    s.start_at = 6.0
+    waits: list[float] = []
+    orig = s.sleep
+
+    def spy(dt: float) -> None:
+        if s.clicks:
+            waits.append(dt)
+        orig(dt)
+
+    s.sleep = spy  # type: ignore[method-assign]
+    assert s.run().ok
+    assert waits and max(waits) <= 0.005
