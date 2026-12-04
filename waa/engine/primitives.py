@@ -59,16 +59,17 @@ DIRECTION_DX: float = 0.20
 DIRECTION_DY: float = 0.20
 
 # ---- Battle-tested Timing Constants (seconds) ----
-# 部署拖拽与 main（waa/core/executor.py）一致：点卡后等 0.2s，拖到中间等 0.2s，
-# 10 步 × 20ms 匀速拖到落点，落点停 0.08s 再抬手，松手后等 0.2s。
-# （2026-11-09 用户要求把两个 0.4s 都改成 0.2s。）
+# 部署拖拽：点卡后等 0.1s，拖到中间等 0.1s，10 步 × 20ms 匀速拖到落点，
+# 落点停 0.08s 再抬手，松手后等 0.1s。
+# （2026-11-09 用户要求把两个 0.4s 改成 0.2s；2026-12-04 用户同意三个 0.2s 再缩到 0.1s，
+# 都在子弹时间里，不影响帧号。）
 DEPLOY_DRAG_STEPS: int = 10
 # 每步 20ms：比游戏帧（16.7ms）略长，保证每个中间点都被处理一次。
 # 12ms 时相邻移动会被合并，落点容易取到中间值。
 DEPLOY_DRAG_STEP: float = 0.02
-CARD_CLICK_WAIT: float = 0.2
-DRAG_MIDDLE_WAIT: float = 0.2
-DROP_WAIT: float = 0.2
+CARD_CLICK_WAIT: float = 0.1
+DRAG_MIDDLE_WAIT: float = 0.1
+DROP_WAIT: float = 0.1
 # 到达落点后、抬手前的停顿：移动和抬起挨太近时，游戏可能按上一个中间点判定落点。
 DROP_HOLD: float = 0.08
 BULLET_STEP_PERIOD: float = 5 * 69905 / (2**21)

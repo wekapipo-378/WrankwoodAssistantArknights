@@ -870,7 +870,7 @@ def test_drag_card_to_tile_uniform_steps_like_main(monkeypatch: pytest.MonkeyPat
 
     assert DEPLOY_DRAG_STEPS == 10
     assert DEPLOY_DRAG_STEP == pytest.approx(0.02)
-    assert DRAG_MIDDLE_WAIT == pytest.approx(0.2)
+    assert DRAG_MIDDLE_WAIT == pytest.approx(0.1)  # 用户 2026-12-04 同意从 0.2 缩到 0.1
     assert DROP_HOLD == pytest.approx(0.08)
 
     geom = ViewportGeometry.from_16_9(1920, 1080)
@@ -917,8 +917,8 @@ def test_drag_card_to_tile_uniform_steps_like_main(monkeypatch: pytest.MonkeyPat
     step_dx = [moves[0][0] - middle[0]] + [moves[i][0] - moves[i - 1][0] for i in range(1, 10)]
     assert max(step_dx) - min(step_dx) <= 1
 
-    # 等待顺序：抓卡 0.05 -> 中间点 0.2 -> 10 × 0.02 -> 落点 0.08
-    assert waits == pytest.approx([0.05, 0.2] + [0.02] * 10 + [0.08])
+    # 等待顺序：抓卡 0.05 -> 中间点 0.1 -> 10 × 0.02 -> 落点 0.08
+    assert waits == pytest.approx([0.05, 0.1] + [0.02] * 10 + [0.08])
 
 
 
