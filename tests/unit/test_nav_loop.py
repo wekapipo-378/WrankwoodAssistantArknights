@@ -1,10 +1,11 @@
-"""步骤 5-5b / 5-5c：自动重进的循环外壳（只打一把）、看血线程判结果。"""
+"""步骤 5-5b / 5-5c / 5-5d：自动重进的循环外壳（只打一把）、看血线程判结果、F8 / F5 / F6。"""
 
 from __future__ import annotations
 
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -104,6 +105,7 @@ def _runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[WaaRuntim
     doc.settings.end_pause = False
     rt._doc = doc
     rt._nav_dev_path = str(tmp_path / "nav_dev.json")
+    rt._f8_ok = True  # 假装 F8 已登记上；F8 的测试自己再改
     monkeypatch.setattr(type(rt._clock_pump), "capture_bus", property(lambda _s: _FakeBus()))
     calls: list[Any] = []
 
@@ -216,9 +218,13 @@ class _FakeWorkerScheduler(_FakeScheduler):
 
 
 def _run_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sch: _FakeWorkerScheduler, nav: NavLoop
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sch: _FakeWorkerScheduler,
+    nav: NavLoop,
+    rt: WaaRuntime | None = None,
 ) -> list[str]:
-    rt = _bare_runtime(tmp_path)
+    rt = rt or _bare_runtime(tmp_path)
     doc = AxisDocument(meta=AxisMeta(name="t", stage_code="1-7"))
     doc.settings.entry_pause.enabled = False
     order: list[str] = []
@@ -502,3 +508,203 @@ def test_capture_problem_moved() -> None:
     bus = _GoodBus()
     bus.error = OSError("x")
     assert "抓屏出错" in str(capture_problem(bus))  # type: ignore[arg-type]
+
+
+# ---- 5-5d：F8 立即退出整个 WAA，导航期 F5 / F6 不生效 ----
+
+
+class _FakeHotkeys:
+    """假热键管理器：记登记了什么；``busy`` 里的键登记失败。"""
+
+    def __init__(self, busy: tuple[str, ...] = ()) -> None:
+        self.busy = busy
+        self.callbacks: dict[str, Any] = {}
+        self._ids: dict[int, str] = {}
+
+    def register(self, spec: str, cb: Any, **_k: Any) -> int:
+        self.callbacks[spec] = cb
+        self._ids[len(self._ids) + 1] = spec
+        return len(self._ids)
+
+    def start(self, **_k: Any) -> dict[int, bool]:
+        return {i: spec not in self.busy for i, spec in self._ids.items()}
+
+    def stop(self, **_k: Any) -> None:
+        pass
+
+
+def _with_hotkeys(rt: WaaRuntime, hk: _FakeHotkeys) -> None:
+    rt._hotkey_manager = hk  # type: ignore[assignment]
+    rt._start_hotkeys()
+
+
+def test_f8_registered_with_f5_f6(tmp_path: Path) -> None:
+    rt = _bare_runtime(tmp_path)
+    hk = _FakeHotkeys()
+    _with_hotkeys(rt, hk)
+    assert set(hk.callbacks) == {"F5", "F6", "F8"}
+    assert rt._f8_ok is True
+
+
+def _nav_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hk: _FakeHotkeys
+) -> tuple[WaaRuntime, list[Any]]:
+    rt, calls = _runtime(tmp_path, monkeypatch)
+    (tmp_path / "nav_dev.json").write_text('{"auto_restart": true}', encoding="utf-8")
+
+    class _T:
+        code, name = "1-7", "暴君"
+
+    monkeypatch.setattr("waa.engine.runtime.check_auto_restart", lambda *_a, **_k: _T())
+    _with_hotkeys(rt, hk)
+    return rt, calls
+
+
+def test_f8_busy_refuses_nav_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, calls = _nav_on(tmp_path, monkeypatch, _FakeHotkeys(busy=("F8",)))
+    assert rt._f8_ok is False
+    with pytest.raises(RuntimeError, match="F8"):
+        rt.start_run()
+    assert calls == []  # 还没建调度器就拒绝
+
+
+def test_f8_ok_nav_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, calls = _nav_on(tmp_path, monkeypatch, _FakeHotkeys())
+    with pytest.raises(RuntimeError, match="已建调度器"):
+        rt.start_run()
+    assert calls == [True]
+
+
+def test_f8_busy_plain_run_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, calls = _runtime(tmp_path, monkeypatch)
+    _with_hotkeys(rt, _FakeHotkeys(busy=("F8",)))
+    with pytest.raises(RuntimeError, match="已建调度器"):
+        rt.start_run()
+    assert calls == [False]
+
+
+class _RawTouch:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def tap(self, x: int, y: int) -> None:
+        self.calls.append(f"tap {x},{y}")
+
+    def touch_down(self, x: int, y: int) -> None:
+        self.calls.append(f"down {x},{y}")
+
+    def touch_up(self, x: int, y: int) -> None:
+        self.calls.append(f"up {x},{y}")
+
+
+def test_f8_blocks_input_and_exits(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    raw = _RawTouch()
+    rt = WaaRuntime(
+        axes_dir=str(tmp_path / "axes"),
+        touch=raw,
+        enable_hotkeys=False,
+        auto_discover_window=False,
+        auto_update_resources=False,
+    )
+    exits: list[int] = []
+    rt._exit = exits.append  # type: ignore[assignment]
+    touch = rt._ensure_touch()
+    touch.touch_down(5, 6)  # 拖到一半
+    with caplog.at_level(logging.INFO):
+        rt._on_hotkey_f8()
+    assert exits == [0]
+    assert raw.calls == ["down 5,6", "up 5,6"]  # 按着的先松开
+    assert "F8" in caplog.text
+    with pytest.raises(RuntimeError):
+        touch.tap(1, 2)
+    assert raw.calls == ["down 5,6", "up 5,6"]  # 之后一下都不点
+
+
+def test_worker_marks_battle_only_during_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nav = _nav()
+    seen: list[bool] = []
+
+    class _Sch(_FakeWorkerScheduler):
+        def run(self, **k: Any) -> dict[str, Any]:
+            seen.append(nav.in_battle)
+            return super().run(**k)
+
+    assert nav.in_battle is False
+    _run_worker(tmp_path, monkeypatch, _Sch("out_of_battle"), nav)
+    assert seen == [True]
+    assert nav.in_battle is False  # 打完等结算算导航期
+
+
+def _hotkey_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[WaaRuntime, list[str]]:
+    rt = _bare_runtime(tmp_path)
+    hits: list[str] = []
+    monkeypatch.setattr(rt, "mark_current_frame", lambda: hits.append("F5"))
+    monkeypatch.setattr(rt, "toggle_manual_pause", lambda: hits.append("F6"))
+    return rt, hits
+
+
+def test_f5_f6_blocked_while_navigating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rt, hits = _hotkey_runtime(tmp_path, monkeypatch)
+    t, gate = _alive_thread()
+    rt._run_thread, rt._nav_loop = t, _nav()  # type: ignore[assignment]
+    with caplog.at_level(logging.INFO):
+        rt._on_hotkey_f5()
+        rt._on_hotkey_f6()
+    assert hits == []
+    lines = [r.getMessage() for r in caplog.records if "导航中" in r.getMessage()]
+    assert len(lines) == 2
+    assert "F5" in lines[0] and "F6" in lines[1]
+    gate.set()
+    t.join(1)
+
+
+def _screen_in_battle(rt: WaaRuntime, monkeypatch: pytest.MonkeyPatch, on: bool) -> None:
+    monkeypatch.setattr(rt._state_store, "clock", lambda: SimpleNamespace(in_battle=on))
+
+
+def test_f5_f6_work_in_battle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, hits = _hotkey_runtime(tmp_path, monkeypatch)
+    t, gate = _alive_thread()
+    nav = _nav()
+    nav.set_in_battle(True)
+    _screen_in_battle(rt, monkeypatch, True)
+    rt._run_thread, rt._nav_loop = t, nav  # type: ignore[assignment]
+    rt._on_hotkey_f5()
+    rt._on_hotkey_f6()
+    assert hits == ["F5", "F6"]
+    gate.set()
+    t.join(1)
+
+
+def test_f5_f6_unchanged_without_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, hits = _hotkey_runtime(tmp_path, monkeypatch)
+    rt._on_hotkey_f5()
+    rt._on_hotkey_f6()
+    rt._nav_loop = _nav()  # 循环已结束：工作线程不在了
+    rt._on_hotkey_f5()
+    assert hits == ["F5", "F6", "F5"]
+
+
+def test_f5_f6_blocked_once_screen_leaves_battle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """结算后调度器要 3 秒才认定离开战斗；这 3 秒里画面已不是战斗，F5 / F6 也要拦。"""
+    rt, hits = _hotkey_runtime(tmp_path, monkeypatch)
+    t, gate = _alive_thread()
+    nav = _nav()
+    nav.set_in_battle(True)  # 调度器还没退出
+    _screen_in_battle(rt, monkeypatch, False)
+    rt._run_thread, rt._nav_loop = t, nav  # type: ignore[assignment]
+    with caplog.at_level(logging.INFO):
+        rt._on_hotkey_f5()
+        rt._on_hotkey_f6()
+    assert hits == []
+    assert caplog.text.count("导航中") == 2
+    gate.set()
+    t.join(1)

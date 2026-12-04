@@ -11,6 +11,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -50,6 +51,7 @@ from waa.platform import (
     input_win32,
     is_foreground,
 )
+from waa.platform.input_gate import InputGate
 from waa.platform.timing import HighResTimer, hybrid_sleep
 from waa.resources.manager import LEVELS_PATH, ResourceManager
 
@@ -142,6 +144,12 @@ class WaaRuntime:
         self._scheduler: AxisScheduler | None = None
         self._run_thread: threading.Thread | None = None
         self._nav_loop: NavLoop | None = None
+        # F8 急停：所有点击、按键都从闸门过；按 F8 关闸后直接退出整个 WAA
+        self._gate = InputGate()
+        self._input = self._gate.input(input_win32)
+        self._gated_touch: Any = None
+        self._exit: Callable[[int], Any] = os._exit
+        self._f8_ok = False
         self._recorder: RunRecorder | None = None
         self._recorder_unsub: Any = None
         self._input_listener: LowLevelInputListener | None = input_listener
@@ -244,21 +252,57 @@ class WaaRuntime:
             self._hotkey_manager = mgr
             mgr.register("F5", self._on_hotkey_f5)
             mgr.register("F6", self._on_hotkey_f6)
-            mgr.start()
+            f8 = mgr.register("F8", self._on_hotkey_f8)
+            started = mgr.start()
+            self._f8_ok = f8 is not None and bool(started.get(f8))
+            if not self._f8_ok:
+                logger.warning("F8 没登记上（可能被别的程序占用）：F8 急停不可用，自动重进不能启动")
         except Exception as exc:
             logger.info("Global hotkeys disabled (%r)", exc)
 
+    def _nav_blocks_hotkey(self, key: str, what: str) -> bool:
+        """自动重进的导航期（循环在跑、但不在战斗中）F5 / F6 只写一行日志。
+
+        战斗中要两样都满足：调度器还在打这一把，且画面上当下看得到战斗界面。
+        结算后调度器要 3 秒才认定离开战斗，这 3 秒也要拦。
+        """
+        with self._lock:
+            nav, t = self._nav_loop, self._run_thread
+        if nav is None or t is None or not t.is_alive():
+            return False
+        if nav.in_battle and self._state_store.clock().in_battle:
+            return False
+        logger.info("导航中，%s（%s）不生效", key, what)
+        return True
+
     def _on_hotkey_f5(self) -> None:
+        if self._nav_blocks_hotkey("F5", "记帧"):
+            return
         try:
             self.mark_current_frame()
         except Exception:
             logger.exception("F5 hotkey handler failed")
 
     def _on_hotkey_f6(self) -> None:
+        if self._nav_blocks_hotkey("F6", "手动暂停"):
+            return
         try:
             self.toggle_manual_pause()
         except Exception:
             logger.exception("F6 hotkey handler failed")
+
+    def _on_hotkey_f8(self) -> None:
+        """F8：拦住一切点击、松开按着的键，然后立即退出整个 WAA，不等手上的动作做完。"""
+        logger.warning("F8：立即退出 WAA")
+        try:
+            self._gate.close()
+        finally:
+            for h in logging.getLogger().handlers:
+                try:
+                    h.flush()
+                except Exception:
+                    pass
+            self._exit(0)
 
     # ---- State & Frame Snapshots ----
     def get_state_dict(self) -> dict[str, Any]:
@@ -455,10 +499,13 @@ class WaaRuntime:
             scheduler.refresh_rate_events()
 
     def _ensure_touch(self) -> Any:
+        """返回过闸门的触控设备。"""
         if self._touch is None:
             self._touch = TouchDevice()
             self._owns_touch = True
-        return self._touch
+        if self._gated_touch is None or self._gated_touch._target is not self._touch:
+            self._gated_touch = self._gate.touch(self._touch)
+        return self._gated_touch
 
     def start_run(self, start_frame: int | None = None, clock_mode: str | None = None) -> None:
         if self.is_recording:
@@ -516,6 +563,8 @@ class WaaRuntime:
                 make_detector=NavDetector,
                 client_size=lambda: client_rect(hwnd)[2:],
             )
+            if not self._f8_ok:
+                raise NavConfigError("F8 没登记上（可能被别的程序占用），按 F8 停不下来")
         except NavConfigError as exc:
             logger.warning("自动重进不能启动：%s", exc)
             raise RuntimeError(f"自动重进不能启动：{exc}") from exc
@@ -551,7 +600,7 @@ class WaaRuntime:
         verifier = ActionVerifier(card_detector=self._card_detector)
         primitives = ActionPrimitives(
             touch=self._ensure_touch(),
-            input_win32=input_win32,
+            input_win32=self._input,
             frame_provider=bus,
             state_store=self._state_store,
             card_detector=self._card_detector,
@@ -638,6 +687,8 @@ class WaaRuntime:
                         return
                 if scheduler.stop_event.is_set():
                     return
+                if nav is not None:
+                    nav.set_in_battle(True)
 
                 ep = self._clock_pump.entry_pause
                 if doc.settings.entry_pause.enabled and ep is not None and not ep.done:
@@ -680,6 +731,8 @@ class WaaRuntime:
             self._state_store.set_error(f"调度器异常：{exc}")
             self._state_store.set_phase("异常停止")
         finally:
+            if nav is not None:
+                nav.set_in_battle(False)
             self._finish_round(scheduler, recorder, unsub)
             if nav is not None:
                 # 调度器已退出、收尾已做完才判：结算前战斗 HUD 会闪回
@@ -919,7 +972,7 @@ class WaaRuntime:
             return
         prim = ActionPrimitives(
             touch=touch,
-            input_win32=input_win32,
+            input_win32=self._input,
             frame_provider=self._clock_pump.capture_bus,
             state_store=self._state_store,
             geometry=self._clock_pump.latest_geom(),

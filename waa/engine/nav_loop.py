@@ -133,6 +133,7 @@ class NavLoop:
         timeout_s: float = SETTLE_TIMEOUT_S,
     ) -> None:
         self.stop_event = threading.Event()
+        self._battle = threading.Event()  # 战斗中：进到战斗画面起，到调度器退出
         self.watcher = watcher
         self.outcome: Outcome | None = None
         self.error: str | None = None
@@ -146,6 +147,14 @@ class NavLoop:
 
     def request_stop(self) -> None:
         self.stop_event.set()
+
+    @property
+    def in_battle(self) -> bool:
+        """战斗中 F5 / F6 照旧；其它时候（编队页、进图途中、等结算）算导航期。"""
+        return self._battle.is_set()
+
+    def set_in_battle(self, on: bool) -> None:
+        (self._battle.set if on else self._battle.clear)()
 
     def start_watch(self) -> None:
         self.watcher.start()
