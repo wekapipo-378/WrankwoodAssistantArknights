@@ -21,7 +21,9 @@ from .stage_detector import START_DEFAULT_THRESHOLD, start_screen_score
 if TYPE_CHECKING:
     from .ocr_service import OcrService
 
-PageKind = Literal["settle", "failed", "map", "detail", "squad", "unknown", "unsupported"]
+PageKind = Literal[
+    "settle", "failed", "map", "detail", "squad", "quit", "unknown", "unsupported"
+]
 Difficulty = Literal["normal", "raid"]
 SquadMode = Literal["normal", "practice", "raid"]
 Blocker = Literal["quick_menu", "story_drawer", "save_proxy", "fixed_squad"]
@@ -52,6 +54,10 @@ PATCH_BOXES: dict[str, Box] = {
     "btn_info": (590, 26, 660, 92),  # 左上 ⓘ，快捷菜单拉下时被盖住
     "hud_enemy": (722, 8, 800, 76),  # 战斗上方的 ENEMY 图标
     "hud_leak": (1240, 16, 1300, 50),  # 扣血后血量右边的「盾牌 ×」
+    # 放弃行动确认框（战斗里按 V 或点齿轮）：门图标、「是否放弃行动？」、右半边「放弃行动」
+    "quit_door": (905, 110, 1065, 320),
+    "quit_ask": (864, 708, 1116, 756),
+    "quit_btn": (1355, 838, 1525, 883),
 }
 PATCH_PAD = 8
 PATCH_MIN = 0.90
@@ -59,11 +65,20 @@ PATCH_MIN = 0.90
 PATCH_MARGIN = 0.15
 # 章节条是半透明的，底色随背景变，只比文字轮廓：地图最低 0.91，其它画面最高 0.32
 # HUD 背景是地图、低血量时整条变红，也只比轮廓
-EDGE_PATCHES = frozenset({"chapter_bar", "hud_enemy", "hud_leak"})
+EDGE_PATCHES = frozenset({"chapter_bar", "hud_enemy", "hud_leak", "quit_door"})
 CHAPTER_BAR_MIN = 0.80
 HUD_MIN = 0.80  # 清楚的 HUD 0.85 以上，淡入淡出 0.57~0.69，其它画面不到 0.45
 LEAK_MIN = 0.80  # 扣过血最低 0.95
 CLEAN_MAX = 0.55  # 没扣血最高 0.40；夹在中间算看不清
+QUIT_PATCHES = ("quit_door", "quit_ask", "quit_btn")  # 三块都像才算放弃行动确认框
+
+# 扣血标记「盾牌 × −N」：N = 这一把一共扣了几点血，白字红底
+LEAK_MARK_BOX: Box = (1240, 14, 1340, 52)
+LEAK_WHITE = 170  # 三个通道都比这亮才算白字
+LEAK_DIGIT_H = 16  # 数字归一后的高度
+LEAK_DIGIT_CANVAS = 20
+LEAK_DIGIT_MIN = 0.80
+LEAK_DIGIT_MARGIN = 0.10
 
 # 底下的画面认得出，但上面盖着东西，一律算「未知」：
 BTN_INFO_MIN = 0.80  # 地图上没盖快捷菜单 0.94 以上，盖着最高 0.49
@@ -139,6 +154,7 @@ class NavPage:
     squad_mode: SquadMode | None = None
     blocker: Blocker | None = None  # 因为盖着什么才算「未知」
     hud: HudRead | None = None  # 战斗画面看得清时才有；战斗中 kind 是「未知」
+    leak: int | None = None  # 扣过血时读出的一共扣了几点血；读不出是 None
     scores: dict[str, float] = field(default_factory=dict)
 
 
@@ -268,6 +284,45 @@ def split_code(
     )
 
 
+def split_leak_digits(frame: np.ndarray) -> tuple[np.ndarray, ...] | None:
+    """切出扣血标记「−N」里的数字（1~2 个）；标记还在滑进来、或不是这个样子就返回 None。"""
+    crop = _crop(frame, LEAK_MARK_BOX)
+    if crop.size == 0:
+        return None
+    white = np.ascontiguousarray((crop.min(axis=2) > LEAK_WHITE).astype(np.uint8))
+    comps = _components(white)
+    minus = [c for c in comps if c[3] <= 3 and 7 <= c[2] <= 14]
+    if len(minus) != 1:
+        return None
+    right_of = minus[0][0] + minus[0][2]
+    boxes: list[list[int]] = []
+    for x, y, w, h, area in comps:
+        if x < right_of or area < 8 or not 6 <= h <= 20:
+            continue
+        if boxes and x < boxes[-1][0] + boxes[-1][2]:  # 「4」会断成两块，横向重叠就并起来
+            bx, by, bw, bh = boxes[-1]
+            x0, y0 = min(bx, x), min(by, y)
+            boxes[-1] = [x0, y0, max(bx + bw, x + w) - x0, max(by + bh, y + h) - y0]
+        else:
+            boxes.append([x, y, w, h])
+    if not 1 <= len(boxes) <= 2 or any(b[3] < 12 for b in boxes):
+        return None
+    out = []
+    for x, y, w, h in boxes:
+        gw = min(LEAK_DIGIT_CANVAS, max(2, round(w * LEAK_DIGIT_H / h)))
+        patch = cv2.resize(white[y : y + h, x : x + w] * 255, (gw, LEAK_DIGIT_H))
+        canvas = np.zeros((LEAK_DIGIT_CANVAS, LEAK_DIGIT_CANVAS), np.uint8)
+        ox, oy = (LEAK_DIGIT_CANVAS - gw) // 2, (LEAK_DIGIT_CANVAS - LEAK_DIGIT_H) // 2
+        canvas[oy : oy + LEAK_DIGIT_H, ox : ox + gw] = patch
+        out.append(canvas)
+    return tuple(out)
+
+
+def digit_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    score = float(cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0])
+    return score if np.isfinite(score) else -1.0
+
+
 def glyph_similarity(image: np.ndarray, template: np.ndarray) -> float:
     return _match_max(image, template[5:-5, 5:-5])
 
@@ -315,7 +370,7 @@ class NavDetector:
             mode: self._load(f"squad_{mode}.png") for mode in ("normal", "practice", "raid")
         }
         self._glyphs: dict[str, dict[str, np.ndarray]] = {
-            s: self._load_glyphs(s) for s in ("map", "detail")
+            s: self._load_glyphs(s) for s in ("map", "detail", "leak")
         }
 
     def _load(self, name: str) -> np.ndarray:
@@ -354,6 +409,24 @@ class NavDetector:
         text = "".join(chars)
         return f"{text[: glyphs.hyphen_at]}-{text[glyphs.hyphen_at :]}", round(worst, 3)
 
+    def read_leak(self, frame: np.ndarray) -> int | None:
+        """扣血标记上的 N（一共扣了几点血）；有一个数字认不准就返回 None。"""
+        digits = split_leak_digits(frame)
+        if digits is None or not self._glyphs["leak"]:
+            return None
+        text = ""
+        for img in digits:
+            ranked = sorted(
+                ((digit_similarity(img, t), c) for c, t in self._glyphs["leak"].items()),
+                reverse=True,
+            )
+            best, char = ranked[0]
+            second = ranked[1][0] if len(ranked) > 1 else -1.0
+            if best < LEAK_DIGIT_MIN or best - second < LEAK_DIGIT_MARGIN:
+                return None
+            text += char
+        return int(text)
+
     def _patch_score(self, gray: np.ndarray, name: str) -> float:
         x0, y0, x1, y1 = PATCH_BOXES[name]
         p = PATCH_PAD
@@ -382,8 +455,12 @@ class NavDetector:
             hits.append("detail")
         if scores["squad"] >= START_DEFAULT_THRESHOLD:
             hits.append("squad")
+        if all(scores[name] >= PATCH_MIN for name in QUIT_PATCHES):
+            hits.append("quit")
         if not hits:
-            return NavPage("unknown", hud=read_hud(scores), scores=scores)
+            hud = read_hud(scores)
+            leak = self.read_leak(frame) if hud == "leak" else None
+            return NavPage("unknown", hud=hud, leak=leak, scores=scores)
         if len(hits) != 1:  # 同时像两个
             return NavPage("unknown", scores=scores)
 

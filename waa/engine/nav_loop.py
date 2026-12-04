@@ -37,6 +37,10 @@ START_FRAME_WAIT_S = 15.0  # 点完开始行动最多等这么久看到开局帧
 LOOK_PERIOD_S = 0.1  # 编队页多久看一次
 START_POLL_S = 0.005  # 点完多久查一次开局帧：和老进图一样快，晚了轴的第一个动作会晚帧
 TRIP_LOOK_S = 0.3  # 离开结算、进关时多久看一次画面（和验收工具一样）
+GEAR_POINT = (118, 30)  # 齿轮露出的上沿：WAA 的帧窗盖着齿轮中间
+QUIT_CONFIRM_POINT = (1440, 862)  # 放弃行动确认框右半边「放弃行动」
+QUIT_WAIT_S = 3.0  # 按 V / 点齿轮之后最多等这么久认出确认框
+QUIT_GONE_S = 8.0  # 点了「放弃行动」之后最多等这么久确认框消失
 OUTCOME_TEXT: dict[str, str] = {
     "success": "成功（没扣血）",
     "failed": "失败",
@@ -61,6 +65,8 @@ def judge_round(
         return False, stop_reason or "用户停止"
     if exit_reason == "out_of_battle":
         return True, "正常打完一把（离开战斗）"
+    if exit_reason == "abandon":
+        return True, "扣血到了设定值，已放弃这一把"
     if exit_reason == "end_pause":
         return False, "开了「结束后暂停」：轴打完已暂停游戏，交给你手动打"
     if exit_reason is None:
@@ -81,8 +87,12 @@ class RoundWatcher:
         *,
         period_s: float = WATCH_PERIOD_S,
         clock: Callable[[], float] = time.perf_counter,
+        leak_limit: int = 1,
+        on_over_limit: Callable[[int | None], None] | None = None,
     ) -> None:
         self._detector = detector
+        self.leak_limit = leak_limit
+        self.on_over_limit = on_over_limit  # 扣血到了设定值时叫一次，参数是读到的 N
         self._bus = bus
         self._period_s = period_s
         self._clock = clock
@@ -90,6 +100,7 @@ class RoundWatcher:
         self._lock = threading.Lock()
         self._halt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._fired = False
         self.error: str | None = None
 
     def start(self) -> None:
@@ -126,6 +137,11 @@ class RoundWatcher:
     def feed(self, page: NavPage, t: float) -> None:
         with self._lock:
             self._tracker.feed(page, t)
+            fire = not self._fired and self._tracker.over_limit(self.leak_limit)
+            self._fired = self._fired or fire
+            count = self._tracker.leak_count
+        if fire and self.on_over_limit is not None:
+            self.on_over_limit(count)
 
     @property
     def tracker(self) -> RoundTracker:
@@ -154,8 +170,10 @@ class NavLoop:
         clock: Callable[[], float] = time.perf_counter,
         poll_s: float = 0.1,
         timeout_s: float = SETTLE_TIMEOUT_S,
+        leak_limit: int = 1,
     ) -> None:
         self.stop_event = threading.Event()
+        self.leak_limit = leak_limit  # 扣多少点血就放弃重开，每把新的看血线程都用它
         self.stop_reason: str | None = None  # 第一次停的原因；网页停止 = 「用户停止」
         self.stage_code = stage_code.strip()  # 启动时的关卡，中途换了就停
         self.target = target  # 配置检查认出的目标关，编队页点开始行动时用
@@ -407,3 +425,76 @@ def _drive(
             if result is not None:
                 return result
         sleep(TRIP_LOOK_S)
+
+
+def abandon_battle(
+    hands: NavHands,
+    *,
+    press_v: Callable[[], None],
+    look: Callable[[], NavPage | None],
+    capture: Callable[[], str | None],
+    stopped: Callable[[], bool],
+    on_event: Callable[[str, dict[str, Any]], None] = lambda _name, _data: None,
+    clock: Callable[[], float] = time.perf_counter,
+    sleep: Callable[[float], None] = time.sleep,
+) -> NavResult:
+    """扣血到了设定值、调度器已退出之后：放弃这一把（决定 10）。
+
+    按 1 次 V 调出放弃行动确认框；3 秒认不出就点 1 下齿轮上沿再等 3 秒。连续两次认出确认框
+    （门图标、「是否放弃行动」、右半边「放弃行动」三块都对）才点 1 下右半边，确认框消失就返回。
+    这是「不点确认框」的唯一例外。不补点：点完确认框还在就停。之后的失败页交给 ``back_to_squad``。
+    """
+
+    def fail(code: str, message: str) -> NavResult:
+        return NavResult(False, code, message)
+
+    def wait(want_quit: bool, timeout_s: float) -> NavResult | None:
+        """等到连续两次「是 / 不是确认框」；到了返回 None，停了或超时返回结果。"""
+        hits = 0
+        deadline = clock() + timeout_s
+        while True:
+            if stopped():
+                return fail("stopped", "自动重进已停")
+            problem = capture()
+            if problem is not None:
+                return fail("capture", problem)
+            page = look()
+            hits = hits + 1 if page is not None and (page.kind == "quit") == want_quit else 0
+            if hits >= 2:
+                return None
+            if clock() >= deadline:
+                return fail("timeout", "")
+            sleep(TRIP_LOOK_S)
+
+    def click(point: tuple[int, int], what: str) -> NavResult | None:
+        problem = hands.problem()
+        if problem is not None:
+            return fail("not_ready", f"{problem}，没有{what}")
+        at = hands.click(point)
+        on_event("click", {"action": what, "point": point, "screen": at})
+        hands.park()
+        return None
+
+    if stopped():
+        return fail("stopped", "自动重进已停，没有放弃")
+    press_v()
+    on_event("key", {"action": "按 V 调出放弃行动确认框"})
+    got = wait(True, QUIT_WAIT_S)
+    if got is not None and got.code == "timeout":
+        clicked = click(GEAR_POINT, "点齿轮")
+        if clicked is not None:
+            return clicked
+        got = wait(True, QUIT_WAIT_S)
+        if got is not None and got.code == "timeout":
+            return fail("quit_not_seen", "按了 V、点了齿轮都没认出放弃行动确认框，已停止")
+    if got is not None:
+        return got
+    clicked = click(QUIT_CONFIRM_POINT, "点放弃行动")
+    if clicked is not None:
+        return clicked
+    got = wait(False, QUIT_GONE_S)
+    if got is not None and got.code == "timeout":
+        return fail("quit_still_open", f"点了放弃行动 {QUIT_GONE_S:.0f} 秒确认框还在，已停止")
+    if got is not None:
+        return got
+    return NavResult(True, "abandoned", "已放弃这一把")

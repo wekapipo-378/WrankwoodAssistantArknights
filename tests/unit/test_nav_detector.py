@@ -484,3 +484,33 @@ def test_look_now_reports_grab_failure(detector, tmp_path):
 
     line = nav_look.look_now(detector, lambda _img: [], grab=boom, small_path=tmp_path / "x.jpg")
     assert line == "没看成：没找到明日方舟窗口"
+
+
+# ---- 6-②：放弃行动确认框、扣了几点血 ----
+
+
+def test_quit_dialog_needs_all_three_patches(detector):
+    assert detector.detect(_paste("quit_door", "quit_ask", "quit_btn")).kind == "quit"
+    assert detector.detect(_paste("quit_door", "quit_ask")).kind == "unknown"
+    assert detector.detect(_paste("quit_ask", "quit_btn")).kind == "unknown"
+    assert "放弃行动确认框" in nav_look.describe(nd.NavPage("quit"))[0]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "count"),
+    [("leakseq_02", 1), ("leakseq_03", 2), ("leakseq_04", 9), ("leak_20261204_150546", 5)],
+)
+def test_leak_count_from_shots(detector, prefix, count):
+    page = detector.detect(_shot(prefix))
+    assert (page.hud, page.leak) == ("leak", count)
+    assert f"一共扣了 {count} 点血" in "\n".join(nav_look.describe(page))
+
+
+def test_leak_count_none_while_mark_slides_in(detector):
+    page = detector.detect(_shot("leakseq_01"))
+    assert page.hud == "leak" and page.leak is None
+
+
+def test_no_leak_count_on_blank(detector):
+    assert nd.split_leak_digits(np.full((1080, 1920, 3), 60, np.uint8)) is None
+    assert detector.read_leak(np.full((1080, 1920, 3), 60, np.uint8)) is None

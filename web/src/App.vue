@@ -7,6 +7,7 @@ import EventLogStream from './components/EventLogStream.vue'
 import AxisFilesCard from './components/AxisFilesCard.vue'
 import AiImportCard from './components/AiImportCard.vue'
 import AxisSettingsCard from './components/AxisSettingsCard.vue'
+import AutoRestartCard from './components/AutoRestartCard.vue'
 import CalibrateAndBindCard from './components/CalibrateAndBindCard.vue'
 import SystemTabPanel from './components/SystemTabPanel.vue'
 import {
@@ -191,6 +192,7 @@ onBeforeUnmount(() => {
       <!-- Tab 3: 设置 (轴参数、校准绑卡、数据与环境维护) -->
       <div v-else class="space-y-3.5">
         <AxisSettingsCard />
+        <AutoRestartCard />
         <CalibrateAndBindCard @started="activeTab = 'execute'" />
         <SystemTabPanel />
       </div>

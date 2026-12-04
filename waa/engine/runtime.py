@@ -57,9 +57,23 @@ from waa.resources.manager import LEVELS_PATH, ResourceManager
 
 from .clock_pump import VALID_CLOCK_MODES, ClockPump
 from .event_bus import EventBus
-from .nav_config import NavConfigError, check_auto_restart, read_nav_config
+from .nav_config import (
+    NavConfig,
+    NavConfigError,
+    check_auto_restart,
+    parse_nav_config,
+    read_nav_config,
+    write_nav_config,
+)
 from .nav_hands import WinHands
-from .nav_loop import NavLoop, RoundWatcher, back_to_squad, capture_problem, start_from_squad
+from .nav_loop import (
+    NavLoop,
+    RoundWatcher,
+    abandon_battle,
+    back_to_squad,
+    capture_problem,
+    start_from_squad,
+)
 from .nav_policy import Target
 from .primitives import ActionPrimitives
 from .recorder import AxisRecorder
@@ -69,6 +83,8 @@ from .state_store import BattleStateStore
 from .verifier import ActionVerifier
 
 logger = logging.getLogger("waa.engine.runtime")
+
+VK_V = 0x56  # 游戏里「放弃行动」的快捷键
 
 
 def _sanitize_filename(name: str, fallback: str = "axis") -> str:
@@ -538,10 +554,14 @@ class WaaRuntime:
             doc, projector, hwnd = self._doc, self._current_projector, self._clock_pump.hwnd
 
         nav = None
-        target = self._check_nav_dev(doc, hwnd)
-        if target is not None:
+        checked = self._check_nav_dev(doc, hwnd)
+        if checked is not None:
+            target, cfg = checked
             nav = NavLoop(
-                RoundWatcher(NavDetector(), bus), stage_code=doc.meta.stage_code, target=target
+                self._round_watcher(bus, cfg.leak_limit),
+                stage_code=doc.meta.stage_code,
+                target=target,
+                leak_limit=cfg.leak_limit,
             )
         with self._lock:
             self._nav_loop = nav
@@ -567,8 +587,8 @@ class WaaRuntime:
             )
         t.start()
 
-    def _check_nav_dev(self, doc: AxisDocument, hwnd: int) -> Target | None:
-        """读 out/nav_dev.json；自动重进开着但不合格就拒绝启动。开着返回目标关，关着返回 None。"""
+    def _check_nav_dev(self, doc: AxisDocument, hwnd: int) -> tuple[Target, NavConfig] | None:
+        """读 out/nav_dev.json；自动重进开着但不合格就拒绝启动。开着返回目标关和配置，关着返回 None。"""
         try:
             cfg = read_nav_config(self._nav_dev_path)
             if cfg is None or not cfg.auto_restart:
@@ -589,12 +609,46 @@ class WaaRuntime:
             logger.warning("自动重进不能启动：%s", exc)
             raise RuntimeError(f"自动重进不能启动：{exc}") from exc
         logger.info(
-            "自动重进配置通过：目标 %s %s，practice=%s（失败就回到编队再打，成功了停）",
+            "自动重进配置通过：目标 %s %s，practice=%s，扣 %d 点血就放弃重开"
+            "（失败就回到编队再打，成功了停）",
             target.code,
             target.name,
             cfg.practice,
+            cfg.leak_limit,
         )
-        return target
+        return target, cfg
+
+    def get_nav_config(self) -> dict[str, Any]:
+        """网页读自动重进设置；没文件就是默认值（关着）。"""
+        cfg = read_nav_config(self._nav_dev_path) or NavConfig(auto_restart=False)
+        return {"auto_restart": cfg.auto_restart, "practice": cfg.practice, "leak_limit": cfg.leak_limit}
+
+    def set_nav_config(self, data: dict[str, Any]) -> dict[str, Any]:
+        """网页保存自动重进设置；值不对抛 ``NavConfigError``。下次按开始才生效。"""
+        cfg = parse_nav_config(data)
+        write_nav_config(self._nav_dev_path, cfg)
+        logger.info(
+            "网页改了自动重进设置：开关 %s，扣 %d 点血就重开（下次开始生效）",
+            "开" if cfg.auto_restart else "关",
+            cfg.leak_limit,
+        )
+        return self.get_nav_config()
+
+    def _round_watcher(self, bus: CaptureBus, leak_limit: int) -> RoundWatcher:
+        watcher = RoundWatcher(NavDetector(), bus, leak_limit=leak_limit)
+        watcher.on_over_limit = lambda count: self._on_over_limit(leak_limit, count)
+        return watcher
+
+    def _on_over_limit(self, limit: int, count: int | None) -> None:
+        """看血线程叫：扣血到了设定值，让这一把的调度器做完手上的动作就退出。"""
+        with self._lock:
+            nav, scheduler = self._nav_loop, self._scheduler
+        if nav is None or scheduler is None or nav.stopped or not nav.in_battle:
+            return
+        got = "扣过血" if count is None else f"扣了 {count} 点血"
+        text = f"{got}（设定扣 {limit} 点就重开）"
+        logger.info("自动重进：%s，手上的动作做完就放弃这一把", text)
+        scheduler.request_abandon(text)
 
     def _prepare_round(
         self,
@@ -748,6 +802,8 @@ class WaaRuntime:
                 nav.set_in_battle(False)
             self._finish_round(scheduler, recorder, unsub)
             if nav is not None:
+                if scheduler.exit_reason == "abandon" and not nav.stopped:
+                    self._abandon_battle(nav)  # 不成就停，下面判结果时会看到停止
                 # 调度器已退出、收尾已做完才判：结算前战斗 HUD 会闪回
                 judged = nav.finish_round(scheduler.exit_reason)
                 if nav.error is not None:
@@ -855,7 +911,7 @@ class WaaRuntime:
             return None
         try:
             logger.info("自动重进：准备第 %d 把", round_no)
-            nav.next_round(RoundWatcher(NavDetector(), bus))
+            nav.next_round(self._round_watcher(bus, nav.leak_limit))
             scheduler, primitives, recorder, unsub = self._prepare_round(
                 doc,
                 projector,
@@ -940,6 +996,44 @@ class WaaRuntime:
             move=self._input.set_cursor,
         )
 
+    def _abandon_battle(self, nav: NavLoop) -> None:
+        """扣血到了设定值：按 V → 认出放弃确认框 → 点 1 下「放弃行动」；不成就停。"""
+        pump = self._clock_pump
+        bus = pump.capture_bus
+        detector = NavDetector()
+
+        def look() -> Any:
+            pkt = bus.latest() if bus is not None else None
+            return None if pkt is None or pkt.bgr is None else detector.detect(pkt.bgr)
+
+        def press_v() -> None:
+            if not is_foreground(pump.hwnd):
+                focus_window(pump.hwnd)
+            self._input.key_down(VK_V)
+            hybrid_sleep(0.05)
+            self._input.key_up(VK_V)
+
+        self._state_store.set_phase("自动重进：扣血到了设定值，放弃这一把")
+        result = abandon_battle(
+            self._nav_hands(nav),
+            press_v=press_v,
+            look=look,
+            capture=lambda: "没有抓屏" if bus is None else capture_problem(bus),
+            stopped=lambda: nav.stopped,
+            on_event=lambda name, data: logger.info("自动重进放弃：%s %s", name, data),
+            sleep=nav.stop_event.wait,
+        )
+        if result.ok:
+            logger.info("自动重进：%s", result.message)
+            return
+        if not nav.stopped:
+            msg = f"自动重进放弃这一把失败：{result.message}"
+            logger.error(msg)
+            self._state_store.set_error(msg)
+            self._state_store.set_phase("放弃失败")
+            self._save_nav_debug("abandon_" + result.code)
+        nav.request_stop(f"放弃失败：{result.message}")
+
     def _back_to_squad(self, nav: NavLoop) -> bool:
         """判出失败后：离开结算、进关，到蓝色演习编队；到了返回 True（接着打下一把）。"""
         bus = self._clock_pump.capture_bus
@@ -999,6 +1093,24 @@ class WaaRuntime:
         self._state_store.set_phase("没看到开局帧")
         self._event_bus.publish("run_aborted", reason="battle_start_missed", message=msg)
         return False
+
+    def _save_nav_debug(self, tag: str) -> str | None:
+        """自动重进出错时存一张当时的画面：``out/debug/nav_<时间>_<tag>.png``。"""
+        pkt = self._clock_pump.latest_packet()
+        if pkt is None or pkt.bgr is None or getattr(pkt.bgr, "size", 0) == 0:
+            return None
+        debug_dir = os.path.join(app_root(), "out", "debug")
+        path = os.path.join(debug_dir, f"nav_{datetime.now():%Y%m%d_%H%M%S}_{tag}.png")
+        try:
+            os.makedirs(debug_dir, exist_ok=True)
+            ok, encoded = cv2.imencode(".png", pkt.bgr)
+            if ok:
+                encoded.tofile(path)
+                logger.info("存了出错时的画面：%s", path)
+                return path
+        except Exception as exc:
+            logger.warning("存出错画面失败：%r", exc)
+        return None
 
     def _save_no_hud_screenshot(self) -> str | None:
         pkt = self._clock_pump.latest_packet()

@@ -34,6 +34,7 @@ KIND_TEXT = {
     "map": "关卡地图",
     "detail": "关卡详情页",
     "squad": "编队页",
+    "quit": "放弃行动确认框",
     "unknown": "未知",
     "unsupported": "不支持（画面不是 16:9）",
 }
@@ -59,6 +60,8 @@ def describe(page: NavPage) -> list[str]:
         lines.append(f"  原因：{BLOCKER_TEXT[page.blocker]}")
     if page.hud is not None:
         lines.append(f"  {HUD_TEXT[page.hud]}")
+    if page.hud == "leak":
+        lines.append(f"  一共扣了 {page.leak if page.leak is not None else '?'} 点血")
     if page.kind == "map":
         for n in page.nodes:
             lines.append(

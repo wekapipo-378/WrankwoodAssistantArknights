@@ -151,7 +151,9 @@ class RoundTracker:
 
     def __init__(self) -> None:
         self.leaked = False
+        self.leak_count: int | None = None  # 连续两次读到同一个 N 才算；只增不减
         self.failed = False
+        self._last_leak: int | None = None
         self._failed_glimpse = False  # 失败页只闪过一次：不敢说失败，更不能说成功
         self._reset_hits = 0
         self._failed_hits = 0
@@ -160,6 +162,7 @@ class RoundTracker:
 
     def _reset(self) -> None:
         self.leaked = self.failed = False
+        self.leak_count = self._last_leak = None
         self._failed_hits = 0
         self._failed_glimpse = False
         self._reads = []
@@ -182,6 +185,15 @@ class RoundTracker:
             self._reads = [*self._reads[-1:], (t, page.hud)]
             if [r for _t, r in self._reads] == ["leak", "leak"]:
                 self.leaked = True
+            if page.leak is not None and page.leak == self._last_leak:
+                self.leak_count = max(self.leak_count or 0, page.leak)
+            self._last_leak = page.leak
+
+    def over_limit(self, limit: int) -> bool:
+        """扣的血到没到「扣多少血就重开」：1 = 看到扣血标记就算；更大要读出 N。"""
+        if limit <= 1:
+            return self.leaked
+        return self.leak_count is not None and self.leak_count >= limit
 
     @property
     def settle_since(self) -> float | None:

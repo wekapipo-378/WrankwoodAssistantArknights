@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 import waa
 from waa.domain.axis import AxisDocument, ClockMode
+from waa.engine.nav_config import NavConfigError
 from waa.io import AxisFormatError, build_ai_conversion_prompt, parse_axis_json
 from waa.paths import app_root, bundle_root
 from waa.platform.input_win32 import is_admin
@@ -456,6 +457,20 @@ def create_app(
         if payload is None:
             raise _not_found(f"未找到关卡地图：{stage_code}")
         return payload
+
+    @app.get("/api/nav/config")
+    def get_nav_config() -> dict[str, Any]:
+        try:
+            return runtime.get_nav_config()
+        except NavConfigError as exc:
+            raise _bad_request(str(exc)) from exc
+
+    @app.put("/api/nav/config")
+    def put_nav_config(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return runtime.set_nav_config(payload)
+        except NavConfigError as exc:
+            raise _bad_request(str(exc)) from exc
 
     @app.post("/api/run/start")
     def run_start(req: StartRunRequest | None = None) -> dict[str, Any]:

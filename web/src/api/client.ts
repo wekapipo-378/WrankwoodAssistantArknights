@@ -74,7 +74,24 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T
 }
 
+export interface NavConfig {
+  auto_restart: boolean
+  practice: boolean
+  leak_limit: number
+}
+
 export const api = {
+  getNavConfig(): Promise<NavConfig> {
+    return requestJson<NavConfig>('/api/nav/config')
+  },
+
+  putNavConfig(cfg: NavConfig): Promise<NavConfig> {
+    return requestJson<NavConfig>('/api/nav/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    })
+  },
+
   health(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/healthz')
   },

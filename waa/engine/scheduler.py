@@ -58,6 +58,7 @@ EXIT_REASON_TEXT: dict[str, str] = {
     "rollback": "帧号回退",
     "bullet_exit_failed": "退出子弹时间失败",
     "end_pause": "轴打完后暂停",
+    "abandon": "扣血到了设定值，放弃这一把",
     "error": "异常",
 }
 
@@ -286,6 +287,9 @@ class AxisScheduler:
         # 自动重进：「结束后暂停」轴打完暂停游戏后直接退出，交给人手动打，不再等离开战斗
         self.end_pause_ends_run = bool(end_pause_ends_run)
         self.exit_reason: str | None = None
+        # 自动重进「扣多少血就重开」：手上的动作做完就退出，不再开始新动作
+        self._abandon = threading.Event()
+        self.abandon_text = ""
 
         self._doc_lock = threading.RLock()
         self._pending: list[AxisAction] = []
@@ -324,6 +328,20 @@ class AxisScheduler:
     def request_stop(self) -> None:
         self.stop_event.set()
         self.event_bus.publish("stop_requested")
+
+    def request_abandon(self, text: str) -> None:
+        """扣血到了设定值：手上这个动作做完就退出（``exit_reason="abandon"``）；等下一个动作时立刻退出。"""
+        self.abandon_text = text
+        self._abandon.set()
+
+    def _check_abandon(self) -> None:
+        if not self._abandon.is_set():
+            return
+        msg = f"放弃这一把：{self.abandon_text}"
+        logger.info("%s（手上没有在做的动作，不再开始新动作）", msg)
+        self.event_bus.publish("abandon_requested", message=self.abandon_text)
+        self._stop_with_reason("abandon")
+        raise StopRequested(msg)
 
     def _stop_with_reason(self, reason: str) -> None:
         """调度器自己要停：先记原因再置停止标志；已经被停过就不改原因。"""
@@ -679,6 +697,7 @@ class AxisScheduler:
         deadline = time.perf_counter() + timeout_s
         while time.perf_counter() < deadline:
             self._check_safety()
+            self._check_abandon()  # 还在等目标帧，没开始动手
             if self.manual_pause_event.is_set():
                 held = self._manual_hold()
                 self._check_safety()
@@ -1445,6 +1464,7 @@ class AxisScheduler:
             while True:
                 while True:
                     self._check_safety()
+                    self._check_abandon()  # 两个动作之间
                     if self.manual_pause_event.is_set():
                         self._manual_hold()
                         self._check_safety()
@@ -1554,6 +1574,7 @@ class AxisScheduler:
                 resumed_work = False
                 while not self.stop_event.is_set():
                     self._check_safety()
+                    self._check_abandon()
                     if self.manual_pause_event.is_set():
                         self._manual_hold(phase="轴完成", resume_phase="轴完成")
                         self._check_safety()
@@ -1585,7 +1606,10 @@ class AxisScheduler:
                 self.state_store.set_manual_paused(False)
                 self.state_store.set_phase("已停止")
                 # Invariant #9: never steal foreground focus when stopped from background
-                skip_pause = self.leave_battle_is_normal and self.exit_reason == "out_of_battle"
+                # 放弃这一把：接着要按 V 调出放弃确认框，不去按暂停
+                skip_pause = self.exit_reason == "abandon" or (
+                    self.leave_battle_is_normal and self.exit_reason == "out_of_battle"
+                )
                 if (
                     not skip_pause
                     and self.primitives.is_running()

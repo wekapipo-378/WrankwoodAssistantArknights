@@ -29,6 +29,7 @@ MAP_1_1 = "A4_20261202_150259_900_1920x1080.png"
 MAP_1_12 = "A5_20261202_150307_898_1920x1080.png"
 SETTLE = "A8_20261202_150018_966_1920x1080.png"
 FAILED = "A9_20261202_150116_605_1920x1080.png"
+QUIT = "quit_20261204_150448_779_1920x1080.png"  # 1-7 战斗里点齿轮弹出的放弃行动确认框
 SQUADS = {
     "normal": "A12-普通_20261202_145846_175_1920x1080.png",
     "practice": "A12-演习_20261202_145811_742_1920x1080.png",
@@ -45,6 +46,9 @@ PATCH_SOURCES = {
     "btn_normal_difficulty": DETAIL_RAID,
     "proxy_off": DETAIL_1_7,
     "btn_info": MAP_1_1,
+    "quit_door": QUIT,
+    "quit_ask": QUIT,
+    "quit_btn": QUIT,
 }
 # 战斗画面没有截图，从录像取：名字 -> (录像, 第几秒)
 VIDEO_PATCHES = {"hud_enemy": ("V1.mp4", 30.0), "hud_leak": ("V1.mp4", 6.0)}
@@ -60,6 +64,17 @@ MAP_GLYPHS = [
     (DETAIL_1_7, 79, 478, "1-6", True),
     (DETAIL_1_7, 793, 298, "1-7", True),
     (DETAIL_1_10, 447, 478, "1-9", True),
+]
+# 扣血标记「−N」的数字：(截图, N)。1-7 不放人漏怪时连拍的；还缺 6、0
+LEAK_DIGITS = [
+    ("leak_20261204_150533_344_1920x1080.png", "1"),
+    ("leakseq_03.png", "2"),
+    ("leak_20261204_150537_707_1920x1080.png", "3"),
+    ("leak_20261204_150542_112_1920x1080.png", "4"),
+    ("leak_20261204_150546_554_1920x1080.png", "5"),
+    ("leak_20261204_150551_031_1920x1080.png", "7"),
+    ("leak_20261204_150555_487_1920x1080.png", "8"),
+    ("leak_20261204_150559_946_1920x1080.png", "9"),
 ]
 # 详情页字模：(截图, 代号左边界 x, 代号)
 DETAIL_GLYPHS = [
@@ -148,6 +163,12 @@ def main() -> int:
         )
     for c, img in found.items():
         save(img, "glyph_detail", f"{c}.png")
+
+    for src, digit in LEAK_DIGITS:
+        digits = nd.split_leak_digits(load(src))
+        if digits is None or len(digits) != 1:
+            raise SystemExit(f"切字失败：{src} 的 −{digit}")
+        save(digits[0], "glyph_leak", f"{digit}.png")
     return 0
 
 
