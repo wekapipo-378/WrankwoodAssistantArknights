@@ -44,6 +44,7 @@ from waa.platform import (
     GlobalHotkeyManager,
     LowLevelInputListener,
     TouchDevice,
+    client_rect,
     focus_window,
     input_win32,
     is_foreground,
@@ -53,6 +54,7 @@ from waa.resources.manager import LEVELS_PATH, ResourceManager
 
 from .clock_pump import VALID_CLOCK_MODES, ClockPump
 from .event_bus import EventBus
+from .nav_config import NavConfigError, check_auto_restart, read_nav_config
 from .primitives import ActionPrimitives
 from .recorder import AxisRecorder
 from .scheduler import AxisScheduler
@@ -102,6 +104,7 @@ class WaaRuntime:
     ) -> None:
         self._axes_dir = os.path.abspath(axes_dir) if axes_dir is not None else os.path.join(app_root(), "axes")
         self._levels_path = levels_path if levels_path is not None else LEVELS_PATH
+        self._nav_dev_path = os.path.join(app_root(), "out", "nav_dev.json")
         self._lock = threading.RLock()
         self._event_bus = EventBus()
         self._state_store = BattleStateStore(initial_phase="idle")
@@ -460,6 +463,7 @@ class WaaRuntime:
                 raise RuntimeError("未检测到游戏窗口，无法启动自动执行")
             doc, projector, hwnd = self._doc, self._current_projector, self._clock_pump.hwnd
 
+        self._check_nav_dev(doc, hwnd)
         mode_str = str(clock_mode or doc.settings.clock_mode).strip().lower()
         if mode_str not in VALID_CLOCK_MODES:
             raise ValueError(f"不支持的时钟模式：{mode_str!r}")
@@ -481,6 +485,32 @@ class WaaRuntime:
                 t,
             )
         t.start()
+
+    def _check_nav_dev(self, doc: AxisDocument, hwnd: int) -> None:
+        """读 out/nav_dev.json；自动重进开着但不合格就拒绝启动（5-5a 通过了也只记日志）。"""
+        try:
+            cfg = read_nav_config(self._nav_dev_path)
+            if cfg is None or not cfg.auto_restart:
+                return
+            from waa.perception.nav_detector import NavDetector
+
+            target = check_auto_restart(
+                cfg,
+                stage_code=doc.meta.stage_code,
+                end_pause=doc.settings.end_pause,
+                levels_path=self._levels_path,
+                make_detector=NavDetector,
+                client_size=lambda: client_rect(hwnd)[2:],
+            )
+        except NavConfigError as exc:
+            logger.warning("自动重进不能启动：%s", exc)
+            raise RuntimeError(f"自动重进不能启动：{exc}") from exc
+        logger.info(
+            "自动重进配置通过：目标 %s %s，practice=%s（5-5a 还不循环，照常打一把）",
+            target.code,
+            target.name,
+            cfg.practice,
+        )
 
     def _prepare_round(
         self,

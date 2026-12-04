@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path[:1]:
 
 from tools.nav_look import BLOCKER_TEXT, HUD_TEXT, KIND_TEXT  # noqa: E402
 from tools.nav_snap import SnapError, save_png, shot_name  # noqa: E402
+from waa.engine.nav_config import load_levels  # noqa: E402
 from waa.engine.nav_policy import (  # noqa: E402
     Confirmer,
     Decision,
@@ -201,14 +202,6 @@ def mouse_in_client(rect: tuple[int, int, int, int]) -> tuple[int, int] | None:
         return None
     x, y = pt.x - rect[0], pt.y - rect[1]
     return (x, y) if 0 <= x < rect[2] and 0 <= y < rect[3] else None
-
-
-def load_levels(path: Path) -> list[dict[str, Any]]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise TargetError(f"读不到关卡资料 {path}：{exc}") from exc
-    return [lv for lv in data if isinstance(lv, dict)]
 
 
 def capture_problem(bus: CaptureBus) -> str | None:
