@@ -13,7 +13,8 @@ import pytest
 import tools.nav_click as nc
 import waa.engine.stage_nav as sn
 from waa.engine.nav_policy import BLANK_POINT, Target
-from waa.engine.stage_nav import LeaveBattle, NavResult
+from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult
+from waa.perception import OcrService
 from waa.perception.nav_detector import DetailInfo, MapNode, NavDetector, NavPage
 
 SHOTS = Path(__file__).resolve().parents[2] / "out" / "nav_shots"
@@ -54,10 +55,10 @@ class _Hands:
 
 
 class _Run:
-    def __init__(self) -> None:
+    def __init__(self, flow: type[LeaveBattle] | type[EnterStage] = LeaveBattle) -> None:
         self.hands = _Hands()
         self.events: list[str] = []
-        self.nav = LeaveBattle(T, self.hands, on_event=lambda n, _d: self.events.append(n))
+        self.nav = flow(T, self.hands, on_event=lambda n, _d: self.events.append(n))
         self.t = 0.0
         self.result: NavResult | None = None
 
@@ -84,7 +85,7 @@ def test_leaked_win_clicks_settle_once_then_stops_on_map():
     r = _leaked().play(SETTLE, 3).play(BLIND, 2).play(MAP, 2)
     assert r.hands.clicks == [BLANK_POINT]
     assert r.result is not None and r.result.ok and r.code() == "on_map"
-    assert r.events == ["in_round", "click", "left_page"]
+    assert [e for e in r.events if e != "page"] == ["in_round", "click", "left_page"]
 
 
 def test_failed_clicks_failed_then_settle():
@@ -201,13 +202,137 @@ def test_mouse_parked_by_program_does_not_count_as_user():
 
 
 def test_only_the_two_blank_clicks_are_allowed():
-    assert sn.ALLOWED_ACTIONS == ("失败页点空白", "结算页点空白")
+    assert LeaveBattle.allowed == ("失败页点空白", "结算页点空白")
+    assert EnterStage.allowed == ("点目标关", "点演习")
 
 
 def test_flow_has_no_real_input():
     src = Path(sn.__file__).read_text(encoding="utf-8")
     for word in ("input_win32", "touch", "SendInput", "SetCursorPos", "mouse_click", "press_key"):
         assert word not in src
+
+
+# ---- 进关：地图 → 详情 → 编队 ---------------------------------------------
+
+NO_NODE = NavPage("map")
+TWO = NavPage("map", nodes=(MapNode("1-7", 959, 338, 0.9, 0.9), MapNode("1-7", 300, 338, 0.9, 0.9)))
+PROXY = NavPage("detail", detail=DetailInfo("1-7", 0.9, "暴君", "normal", True, True))
+NO_NAME = NavPage("detail", detail=DetailInfo("1-7", 0.9, None, "normal", True, False))
+WRONG = NavPage("detail", detail=DetailInfo("1-1", 0.9, "孤岛", "normal", True, False))
+GREY = NavPage("detail", detail=DetailInfo("1-7", 0.9, "暴君", "normal", False, False))
+NODE, PRACTICE = (959, 338), (1340, 985)
+
+
+def _enter() -> _Run:
+    return _Run(EnterStage)
+
+
+def _at_detail() -> _Run:
+    return _enter().play(MAP, 2.4).play(BLIND, 0.9)
+
+
+def test_enter_clicks_node_then_practice_and_stops_at_squad():
+    r = _at_detail().play(DETAIL, 2.4).play(BLIND, 1.5).play(SQUAD, 3)
+    assert r.hands.clicks == [NODE, PRACTICE]
+    assert r.result is not None and r.result.ok and r.code() == "on_squad"
+
+
+def test_enter_waits_for_the_map():
+    r = _enter().play(BLIND, 600)
+    assert r.result is None
+    assert r.play(MAP, 2.4).hands.clicks == [NODE]
+
+
+def test_enter_uses_latest_node_position():
+    r = _enter()
+    for i in range(8):
+        r.play(NavPage("map", nodes=(MapNode("1-7", 959 - i, 338, 0.9, 0.9),)), 0.3)
+    (x, _y), *rest = r.hands.clicks
+    assert not rest and x <= 959 - 4
+
+
+@pytest.mark.parametrize(("page", "word"), [(NO_NODE, "找不到"), (TWO, "不唯一")])
+def test_enter_bad_map_stops_without_click(page, word):
+    r = _enter().play(page, 4)
+    assert r.result is None  # 还没到 5 秒
+    r.play(page, 4)
+    assert r.hands.clicks == [] and r.code() == "refused" and word in r.result.message
+
+
+@pytest.mark.parametrize(
+    ("page", "word"),
+    [(PROXY, "代理"), (NO_NAME, "关卡名"), (WRONG, "代号"), (GREY, "演习按钮不可点")],
+)
+def test_enter_bad_detail_never_clicks_practice(page, word):
+    r = _at_detail().play(page, 10)
+    assert r.hands.clicks == [NODE] and r.code() == "refused" and word in r.result.message
+
+
+def test_enter_short_bad_reading_is_tolerated():
+    r = _at_detail().play(NO_NAME, 2).play(DETAIL, 2.4)
+    assert r.hands.clicks == [NODE, PRACTICE]
+
+
+def test_enter_bad_reading_restarts_the_dwell():
+    r = _at_detail()
+    for _ in range(3):
+        r.play(DETAIL, 0.9).play(NO_NAME, 0.6)
+    assert r.hands.clicks == [NODE]
+
+
+@pytest.mark.parametrize("mode", ["normal", "raid", None])
+def test_enter_wrong_squad_is_not_success(mode):
+    r = _at_detail().play(DETAIL, 2.4).play(BLIND, 0.9).play(NavPage("squad", squad_mode=mode), 10)
+    assert len(r.hands.clicks) == 2 and r.code() == "refused" and not r.result.ok
+
+
+@pytest.mark.parametrize(
+    ("page", "code"),
+    [
+        (DETAIL, "left_by_user"),
+        (SQUAD, "left_by_user"),
+        (FAILED, "unexpected_page"),
+        (SETTLE, "unexpected_page"),
+        (CLEAN, "unexpected_battle"),
+    ],
+)
+def test_enter_stops_on_pages_it_did_not_open(page, code):
+    r = _enter().play(page, 8)
+    assert r.hands.clicks == [] and r.code() == code
+
+
+def test_enter_squad_without_practice_click_stops():
+    r = _at_detail().play(SQUAD, 3)
+    assert r.hands.clicks == [NODE] and r.code() == "left_by_user"
+
+
+def test_enter_no_reaction_and_timeouts():
+    assert _enter().play(MAP, 30).code() == "no_reaction"
+    assert _at_detail().play(BLIND, 30).code() == "next_page_timeout"
+    assert _at_detail().play(DETAIL, 30).code() == "no_reaction"
+    assert _at_detail().play(DETAIL, 2.4).play(BLIND, 30).code() == "next_page_timeout"
+
+
+def test_enter_back_on_map_is_not_clicked_again():
+    r = _at_detail().play(MAP, 3)
+    assert r.hands.clicks == [NODE] and r.code() == "again"
+
+
+def test_enter_user_mouse_after_click_stops():
+    r = _at_detail()
+    r.hands.pos = (400, 400)
+    r.play(DETAIL, 3)
+    assert r.hands.clicks == [NODE] and r.code() == "user_mouse"
+
+
+def test_moving_mouse_is_logged_before_the_click():
+    r = _enter()
+    for i in range(10):
+        r.hands.pos = (700 + 10 * i, 500)
+        r.play(MAP, 0.3)
+    assert r.hands.clicks == [] and r.events.count("mouse_wait") == 1
+    r.play(MAP, 1.8)
+    assert r.hands.clicks == [NODE] and r.events[-1] != "mouse_wait"
 
 
 # ---- 录像：假鼠标走一遍 ---------------------------------------------------
@@ -239,6 +364,28 @@ def test_recordings(video, start, end, clicked, code):
     cap.release()
     assert len(r.nav.clicked) == len(r.hands.clicks)
     assert (r.nav.clicked, r.code()) == (clicked, code)
+
+
+def test_enter_on_recording():
+    # 录像不会响应点击：V1 里用户自己走了一遍地图 → 详情 → 编队。
+    # 用户走得快（每个画面 1 秒多），所以每 0.1 秒一帧当 0.3 秒喂，等于放慢 3 倍。
+    path = SHOTS / "V1.mp4"
+    if not path.is_file():
+        pytest.skip("没有录像 V1.mp4")
+    service = OcrService()
+    det, r = NavDetector(), _enter()
+    cap = cv2.VideoCapture(str(path))
+    sec = 19.0
+    ocr = nc.ocr_lines(service)
+    while sec < 24.0 and r.result is None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * 60))
+        ok, frame = cap.read()
+        assert ok
+        r.play(det.detect(frame, ocr=ocr), 0.3)
+        sec += 0.1
+    cap.release()
+    service.close()
+    assert (r.nav.clicked, r.code()) == (["点目标关", "点演习"], "on_squad")
 
 
 # ---- 验收工具 -------------------------------------------------------------
@@ -302,6 +449,16 @@ def test_main_refuses_before_looking_for_the_game(
     argv = [code, "--levels", str(levels)]
     assert nc.main(argv, ask=lambda _p: answer, admin=lambda: admin) == 1
     assert word in capsys.readouterr().out
+
+
+def test_main_enter_refuses_missing_glyphs(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "levels.json"
+    data = [{"code": "4-8", "name": "某关", "stageId": "main_04-08"}]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(nc, "find_game_window", lambda: pytest.fail("不该找游戏"))
+    argv = ["4-8", "--enter", "--levels", str(path)]
+    assert nc.main(argv, ask=lambda _p: "yes", admin=lambda: True) == 1
+    assert "缺字模" in capsys.readouterr().out
 
 
 def test_recorder_saves_before_and_after_click(tmp_path, monkeypatch):

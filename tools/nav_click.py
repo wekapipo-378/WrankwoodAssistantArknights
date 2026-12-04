@@ -1,7 +1,8 @@
-"""步骤 3 验收工具：打完一把后，替你点掉失败页和失败的结算页，认到地图就停。
+"""自动重进的验收工具，会真的点游戏，最多 2 下。要管理员，启动时输入 yes。按 F8 立刻停。
 
-会真的点游戏，最多 2 下；成功（没扣血打赢）一下都不点。要管理员，启动时输入 yes。
-用法：``nav_click.py 1-7``，自己打一把演习，打完别碰鼠标。按 F8 立刻停。
+``nav_click.py 1-7``（步骤 3）：自己打一把演习，打完它点掉失败页和失败的结算页，认到地图就停；
+成功（没扣血打赢）一下都不点。
+``nav_click.py 1-7 --enter``（步骤 4）：停在地图上，它点目标关、核对详情、点演习，到编队就停。
 日志和截图存到 ``out/nav_runs/click_<时间>/``（不进 git）。
 """
 
@@ -29,9 +30,17 @@ if str(ROOT) not in sys.path[:1]:
 from tools.nav_dry_run import RUNS_DIR, STOP_HOTKEY, capture_problem, load_levels  # noqa: E402
 from tools.nav_look import HUD_TEXT  # noqa: E402
 from tools.nav_snap import SnapError, save_png, shot_name  # noqa: E402
-from waa.engine.nav_policy import REF_H, REF_W, Point, TargetError, resolve_target  # noqa: E402
-from waa.engine.stage_nav import LeaveBattle, NavResult  # noqa: E402
-from waa.perception.nav_detector import NavDetector  # noqa: E402
+from waa.engine.nav_policy import (  # noqa: E402
+    REF_H,
+    REF_W,
+    Point,
+    TargetError,
+    missing_glyph_text,
+    resolve_target,
+)
+from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult  # noqa: E402
+from waa.perception import OcrService  # noqa: E402
+from waa.perception.nav_detector import NavDetector, OcrLines  # noqa: E402
 from waa.platform import (  # noqa: E402
     CaptureBus,
     GlobalHotkeyManager,
@@ -55,6 +64,10 @@ def cursor_pos() -> Point:
     if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
         raise OSError("读不到鼠标位置")
     return pt.x, pt.y
+
+
+def ocr_lines(service: OcrService) -> OcrLines:
+    return lambda img: [str(line.get("text") or "") for line in service.ocr_text_boxes(img)]
 
 
 class WinHands:
@@ -152,6 +165,8 @@ class Recorder:
             "in_round": "看到战斗了，打完后由程序接手",
             "click": f"点：{data.get('action')} {data.get('point')}",
             "left_page": "画面变了",
+            "mouse_wait": "鼠标在动，先不点",
+            "page": f"{data.get('page')} {data.get('verdict')}（{'；'.join(data.get('reasons', []))}）",
         }.get(name, name)
         self._out(f"[{self._now():%H:%M:%S}] {text}")
         self.write(name, data, shot=name == "click")
@@ -165,7 +180,12 @@ class Recorder:
 
 
 def run_live(
-    nav: LeaveBattle, detector: NavDetector, rec: Recorder, bus: CaptureBus, stop: threading.Event
+    nav: LeaveBattle | EnterStage,
+    detector: NavDetector,
+    rec: Recorder,
+    bus: CaptureBus,
+    stop: threading.Event,
+    ocr: OcrLines | None = None,
 ) -> NavResult:
     hud: str | None = None
     while not stop.is_set():
@@ -175,7 +195,7 @@ def run_live(
         packet = bus.latest()
         if packet is not None:
             rec.frame = packet.bgr
-            page = detector.detect(packet.bgr)
+            page = detector.detect(packet.bgr, ocr=ocr)
             if page.hud is not None and page.hud != hud:
                 hud = page.hud
                 rec.write("hud", {"state": hud, "text": HUD_TEXT[hud]})
@@ -194,19 +214,30 @@ def main(
     ask: Callable[[str], str] = input,
     admin: Callable[[], bool] = is_admin,
 ) -> int:
-    parser = argparse.ArgumentParser(description="步骤 3：点掉失败页和失败的结算页")
+    parser = argparse.ArgumentParser(description="自动重进验收工具（会真的点游戏）")
     parser.add_argument("code", nargs="?", default="1-7", help="目标关，如 1-7")
     parser.add_argument("--levels", type=Path, default=Path(LEVELS_PATH), help="levels.json 位置")
+    parser.add_argument("--enter", action="store_true", help="步骤 4：从地图走到编队页")
     args = parser.parse_args(argv)
     try:
         target = resolve_target(load_levels(args.levels), args.code)
     except TargetError as exc:
         print(f"目标关不能用：{exc}")
         return 1
+    detector = NavDetector()
+    missing = missing_glyph_text(detector, target.code) if args.enter else None
+    if missing is not None:
+        print(f"{target.code} 还缺字模，认不全：{missing}")
+        return 1
     if not admin():
         print("没有管理员权限，点了游戏也不会有反应，已退出")
         return 1
-    print("这个工具会真的点游戏：失败页 1 下、失败的结算页 1 下，认到地图就停。")
+    what = (
+        f"点地图上的 {target.code} 1 下、演习 1 下，到编队就停，不会点开始行动"
+        if args.enter
+        else "失败页 1 下、失败的结算页 1 下，认到地图就停"
+    )
+    print(f"这个工具会真的点游戏：{what}。")
     if ask("确定就输入 yes 回车：").strip().lower() != "yes":
         print("没有输入 yes，已退出，什么都没点")
         return 1
@@ -225,13 +256,17 @@ def main(
         return 1
     rec = Recorder(RUNS_DIR / f"click_{datetime.now():%Y%m%d_%H%M%S}")
     bus = CaptureBus(hwnd)
+    service = OcrService() if args.enter else None
     try:
         bus.start()
-        rec.write("start", {"code": target.code})
-        print(f"开始：打一把 {target.code} 演习，打完别碰鼠标。按 {STOP_HOTKEY} 立刻停")
+        rec.write("start", {"code": target.code, "enter": args.enter})
+        todo = f"停在能看到 {target.code} 的地图上" if args.enter else f"打一把 {target.code} 演习"
+        print(f"开始：{todo}，之后别碰鼠标。按 {STOP_HOTKEY} 立刻停")
         print(f"日志：{rec.run_dir}")
-        nav = LeaveBattle(target, WinHands(hwnd, stop), on_event=rec.event)
-        result = run_live(nav, NavDetector(), rec, bus, stop)
+        flow = EnterStage if args.enter else LeaveBattle
+        nav = flow(target, WinHands(hwnd, stop), on_event=rec.event)
+        ocr = None if service is None else ocr_lines(service)
+        result = run_live(nav, detector, rec, bus, stop, ocr)
         rec.write(
             "result",
             {"ok": result.ok, "code": result.code, "message": result.message, "clicked": nav.clicked},
@@ -248,6 +283,8 @@ def main(
     finally:
         stop.set()
         bus.stop()
+        if service is not None:
+            service.close()
         rec.close()
         manager.stop()
 
