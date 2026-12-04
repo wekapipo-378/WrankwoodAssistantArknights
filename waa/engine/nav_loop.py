@@ -196,6 +196,12 @@ class NavLoop:
     def start_watch(self) -> None:
         self.watcher.start()
 
+    def next_round(self, watcher: RoundWatcher) -> None:
+        """下一把开打前：换上新的看血线程（旧的停了不能再开），清掉上一把的结果。"""
+        self.watcher = watcher
+        self.outcome = None
+        self.error = None
+
     @property
     def tracker(self) -> RoundTracker:
         """看血线程那份记录；看血线程停了之后才能交给 ``LeaveBattle`` 接着喂。"""

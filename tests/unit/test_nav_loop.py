@@ -1395,8 +1395,11 @@ def _trip_worker(
         return NavResult(*result)
 
     monkeypatch.setattr("waa.engine.runtime.back_to_squad", fake)
-    order = _run_worker(tmp_path, monkeypatch, _FakeWorkerScheduler(reason), nav)
-    return nav, order, trips
+    rt = _bare_runtime(tmp_path)
+    nexts: list[str] = []
+    monkeypatch.setattr(rt, "_next_round", lambda *_a, **_k: nexts.append("next") and None)
+    order = _run_worker(tmp_path, monkeypatch, _FakeWorkerScheduler(reason), nav, rt)
+    return nav, order + nexts, trips
 
 
 def test_worker_failed_goes_back_to_squad(
@@ -1404,18 +1407,18 @@ def test_worker_failed_goes_back_to_squad(
 ) -> None:
     with caplog.at_level(logging.INFO):
         nav, order, trips = _trip_worker(tmp_path, monkeypatch, "failed")
-    assert order == ["finish", "judge"]  # 没有红字
+    assert order == ["finish", "judge", "next"]  # 没有红字，回到编队就准备下一把
     assert trips == [nav.watcher.tracker]  # 接着用看血线程那份记录
-    assert nav.stopped and "已到编队" in (nav.stop_reason or "")
     assert "已到蓝色演习编队" in caplog.text
 
 
-@pytest.mark.parametrize("outcome", ["success", "unreadable"])
+@pytest.mark.parametrize(("outcome", "word"), [("success", "成功"), ("unreadable", "读不准")])
 def test_worker_not_failed_stays(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, word: str
 ) -> None:
-    _nav_, order, trips = _trip_worker(tmp_path, monkeypatch, outcome)
-    assert trips == [] and order == ["finish", "judge"]
+    nav, order, trips = _trip_worker(tmp_path, monkeypatch, outcome)
+    assert trips == [] and order == ["finish", "judge"]  # 不回编队、不开下一把
+    assert nav.stopped and word in (nav.stop_reason or "")
 
 
 @pytest.mark.parametrize("reason", ["user_stop", "rollback", "bullet_exit_failed", None])
@@ -1433,3 +1436,246 @@ def test_worker_trip_fail_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert len(trips) == 1
     assert "鼠标动了" in order[-1]  # 网页红字
     assert nav.stopped and "鼠标动了" in (nav.stop_reason or "")
+
+
+# ---- 5-7：回到编队后接着打下一把 ----
+
+
+class _RoundSch(_FakeWorkerScheduler):
+    """假调度器：打轴时记一笔，还能在打轴途中做点事（改轴、把帧号走远）。"""
+
+    def __init__(self, name: str, log: list[str], during: Any = None) -> None:
+        super().__init__("out_of_battle")
+        self.name, self._log, self._during = name, log, during
+
+    def run(self, **k: Any) -> dict[str, Any]:
+        self._log.append(f"run{self.name}:start_frame={k.get('start_frame')}")
+        if self._during is not None:
+            self._during()
+        return super().run(**k)
+
+
+def _loop_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    outcomes: list[str],
+    squads: list[tuple[bool, str, str]] | None = None,
+    during: dict[int, Any] | None = None,
+    trip: Any = None,
+    rt: WaaRuntime | None = None,
+) -> tuple[WaaRuntime, NavLoop, list[str], list[Any], list[_FakeWatcher]]:
+    """一直跑到停：每把的结果按 ``outcomes``，编队点开始的结果按 ``squads``（缺省都成功）。"""
+    from waa.engine.stage_nav import NavResult
+
+    rt = rt or _bare_runtime(tmp_path)
+    doc = _doc()
+    doc.settings.entry_pause.enabled = False
+    rt._doc = doc
+    log: list[str] = []
+    watchers = [_FakeWatcher(o) for o in outcomes]
+    made = iter(watchers[1:])
+    nav = _nav(watchers[0], target=Target("1-7", "暴君"))
+    squad_results = list(squads or [])
+    during = during or {}
+    prepared: list[Any] = []
+
+    def fake_squad(*_a: Any, **k: Any) -> Any:
+        log.append("squad")
+        k["arm"]()  # 真的 start_from_squad 在点下去之前归零
+        clk = rt._state_store.clock()
+        log.append(f"frame={clk.frame} deployed={len(rt._state_store.deployed())}")
+        got = squad_results.pop(0) if squad_results else (True, "battle_start", "看到开局帧")
+        return NavResult(*got)
+
+    def fake_trip(*_a: Any, **_k: Any) -> Any:
+        log.append("trip")
+        if trip is not None:
+            trip(nav)
+        return NavResult(True, "on_squad", "已到蓝色演习编队")
+
+    def fake_prepare(
+        doc_: Any, _proj: Any, _hwnd: Any, _bus: Any, _mode: Any, start_frame: Any, **k: Any
+    ) -> Any:
+        n = len(prepared) + 2
+        prepared.append((doc_, start_frame, k.get("leave_battle_is_normal")))
+        log.append("prepare")
+        return _RoundSch(str(n), log, during.get(n)), object(), object(), None
+
+    monkeypatch.setattr("waa.engine.runtime.start_from_squad", fake_squad)
+    monkeypatch.setattr("waa.engine.runtime.back_to_squad", fake_trip)
+    monkeypatch.setattr("waa.engine.runtime.RoundWatcher", lambda *_a, **_k: next(made))
+    monkeypatch.setattr(rt, "_prepare_round", fake_prepare)
+    monkeypatch.setattr(rt, "_wait_battle_start", lambda *_a, **_k: True)
+    monkeypatch.setattr(rt, "_finish_round", lambda *_a: log.append("finish"))
+    monkeypatch.setattr(type(rt._clock_pump), "capture_bus", property(lambda _s: _FakeBus()))
+    monkeypatch.setattr(
+        "waa.engine.runtime.start_session_log", lambda **_k: log.append("log_start")
+    )
+    monkeypatch.setattr("waa.engine.runtime.stop_session_log", lambda: log.append("log_stop"))
+    rt._run_worker(  # type: ignore[arg-type]
+        _RoundSch("1", log, during.get(1)), object(), doc, None, object(), None, nav
+    )
+    log.append(f"error={rt._state_store.snapshot().error or '-'}")
+    return rt, nav, log, prepared, watchers
+
+
+def test_loop_failed_then_success_plays_two_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from waa.domain.state import DeployedUnit
+
+    rt = _bare_runtime(tmp_path)
+    edited = _doc()
+    edited.settings.entry_pause.enabled = False
+
+    def dirty() -> None:  # 第一把打到一半：帧号走远、部署了干员、网页上改了轴
+        rt._clock_pump.switch_clock(rt._clock_pump.clock_mode, arm_frame=1234)
+        rt._state_store.set_deployed([DeployedUnit("能天使")])
+        rt._doc = edited
+
+    rt, nav, log, prepared, watchers = _loop_worker(
+        tmp_path, monkeypatch, outcomes=["failed", "success"], during={1: dirty}, rt=rt
+    )
+    assert log == [
+        "log_start",
+        "squad", "frame=0 deployed=0", "run1:start_frame=None", "finish",
+        "trip",
+        "prepare",
+        "squad", "frame=0 deployed=0", "run2:start_frame=None", "finish",
+        "log_stop",
+        "error=-",
+    ]  # fmt: skip
+    assert prepared == [(edited, None, True)]  # 第二把用网页上当前的轴，从编队开始
+    assert nav.watcher is watchers[1] and watchers[1].calls == ["start", "stop"]  # 看血新建
+    assert watchers[0].calls == ["start", "stop"]
+    assert nav.stopped and "成功" in (nav.stop_reason or "")
+
+
+def test_loop_keeps_going_until_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _rt, nav, log, prepared, _w = _loop_worker(
+        tmp_path, monkeypatch, outcomes=["failed", "failed", "success"]
+    )
+    assert [x for x in log if x.startswith("run")] == [
+        "run1:start_frame=None", "run2:start_frame=None", "run3:start_frame=None"
+    ]  # fmt: skip
+    assert len(prepared) == 2 and nav.stopped
+
+
+def test_loop_unreadable_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _rt, nav, log, prepared, _w = _loop_worker(
+        tmp_path, monkeypatch, outcomes=["failed", "unreadable"]
+    )
+    assert prepared and "trip" in log and log.count("squad") == 2
+    assert log[-3:] == ["finish", "log_stop", "error=-"]
+    assert nav.stopped and "读不准" in (nav.stop_reason or "")
+
+
+def test_loop_registers_new_scheduler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """第二把的调度器要登记上，网页「停止」才停得到它。"""
+    rt = _bare_runtime(tmp_path)
+    seen: list[str] = []
+    _rt, _nav_, _log, _p, _w = _loop_worker(
+        tmp_path,
+        monkeypatch,
+        outcomes=["failed", "success"],
+        during={2: lambda: seen.append(getattr(rt._scheduler, "name", "-"))},
+        rt=rt,
+    )
+    assert seen == ["2"]
+
+
+@pytest.mark.parametrize(
+    ("code", "msg"),
+    [
+        ("entry_pause_not_armed", "勾了开局暂停却没挂上，没有点开始行动"),
+        ("not_ready", "点了开始行动之后停止：游戏不在前台"),
+        ("battle_start_missed", "没看到开局帧（倍速键跳亮），帧号不可信，已停止"),
+    ],
+)
+def test_loop_round2_squad_fail_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, msg: str
+) -> None:
+    _rt, nav, log, _p, _w = _loop_worker(
+        tmp_path,
+        monkeypatch,
+        outcomes=["failed", "success"],
+        squads=[(True, "battle_start", "看到开局帧"), (False, code, msg)],
+    )
+    assert "run2:start_frame=None" not in log  # 不打轴
+    assert log[-4:-1] == ["frame=0 deployed=0", "finish", "log_stop"]  # 收尾（撤开局暂停）
+    assert msg in log[-1]  # 网页红字
+    assert nav.stopped and msg in (nav.stop_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("new", "word"), [(_doc(end_pause=True), "结束后暂停"), (_doc("1-8"), "1-8")]
+)
+def test_loop_round2_checks_current_axis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new: AxisDocument, word: str
+) -> None:
+    rt = _bare_runtime(tmp_path)
+
+    def edit() -> None:
+        rt._doc = new
+
+    _rt, nav, log, _p, _w = _loop_worker(
+        tmp_path, monkeypatch, outcomes=["failed", "success"], during={1: edit}, rt=rt
+    )
+    assert log.count("squad") == 1  # 第二把 0 下
+    assert log[-4:-1] == ["prepare", "finish", "log_stop"]
+    assert word in log[-1]
+    assert nav.stopped and word in (nav.stop_reason or "")
+
+
+def test_loop_stop_during_trip_no_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """回编队刚到时按了停止：不准备下一把。"""
+    _rt, nav, log, prepared, _w = _loop_worker(
+        tmp_path,
+        monkeypatch,
+        outcomes=["failed", "success"],
+        trip=lambda nav_: nav_.request_stop(),
+    )
+    assert prepared == [] and log.count("squad") == 1
+    assert nav.stopped and nav.stop_reason == "用户停止"
+
+
+def test_prepare_round_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """准备新一局：换时钟 → 预加载 → 新建执行器 → 挂开局暂停（回调是这一把新建的）。"""
+    rt = _bare_runtime(tmp_path)
+    pump = rt._clock_pump
+    order: list[str] = []
+    got: dict[str, Any] = {}
+
+    class _Prim:
+        def __init__(self, **_k: Any) -> None:
+            order.append("primitives")
+
+        def tap_entry_pause(self) -> None:
+            pass
+
+    def make_scheduler(**k: Any) -> Any:
+        order.append("scheduler")
+        return SimpleNamespace(clock=k["clock"])
+
+    monkeypatch.setattr(pump, "switch_clock", lambda *_a, **_k: order.append("switch_clock"))
+    monkeypatch.setattr(rt._card_detector, "preload", lambda **_k: order.append("preload"))
+    monkeypatch.setattr(rt, "_ensure_touch", lambda: object())
+    monkeypatch.setattr("waa.engine.runtime.ActionPrimitives", _Prim)
+    monkeypatch.setattr(
+        "waa.engine.runtime.RunRecorder",
+        lambda: order.append("recorder") or SimpleNamespace(record_event=lambda *_a, **_k: None),
+    )
+    monkeypatch.setattr("waa.engine.runtime.AxisScheduler", make_scheduler)
+    monkeypatch.setattr(
+        pump,
+        "set_entry_pause",
+        lambda _cfg, on_pause=None: order.append("entry_pause") or got.update(cb=on_pause),
+    )
+    sch, prim, _rec, unsub = rt._prepare_round(
+        _doc(), None, 1, _FakeBus(), "hybrid", None, leave_battle_is_normal=True  # type: ignore[arg-type]
+    )
+    unsub()
+    assert order == ["switch_clock", "preload", "primitives", "recorder", "scheduler", "entry_pause"]
+    assert got["cb"] == prim.tap_entry_pause
+    assert sch.clock is pump.clock

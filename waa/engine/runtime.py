@@ -589,7 +589,7 @@ class WaaRuntime:
             logger.warning("自动重进不能启动：%s", exc)
             raise RuntimeError(f"自动重进不能启动：{exc}") from exc
         logger.info(
-            "自动重进配置通过：目标 %s %s，practice=%s（判出失败会回到编队停下，还不打第二把）",
+            "自动重进配置通过：目标 %s %s，practice=%s（失败就回到编队再打，成功了停）",
             target.code,
             target.name,
             cfg.practice,
@@ -683,82 +683,62 @@ class WaaRuntime:
         unsub: Any,
         nav: NavLoop | None = None,
     ) -> None:
+        """跑一把；自动重进时失败回到编队就接着准备、打下一把，直到停。"""
         session_log_path: str | None = None
+        try:
+            session_log_path = start_session_log(prefix="run")
+        except Exception:
+            logger.debug("start_session_log failed", exc_info=True)
+        try:
+            round_no = 1
+            while self._run_round(
+                scheduler, primitives, doc, start_frame, recorder, unsub, nav, round_no,
+                session_log_path,
+            ):  # fmt: skip
+                assert nav is not None
+                round_no += 1
+                nxt = self._next_round(nav, round_no)
+                if nxt is None:
+                    break
+                scheduler, primitives, doc, recorder, unsub = nxt
+                start_frame = None
+        finally:
+            try:
+                stop_session_log()
+            except Exception:
+                logger.debug("stop_session_log failed", exc_info=True)
+
+    def _run_round(
+        self,
+        scheduler: AxisScheduler,
+        primitives: ActionPrimitives,
+        doc: AxisDocument,
+        start_frame: int | None,
+        recorder: RunRecorder,
+        unsub: Any,
+        nav: NavLoop | None,
+        round_no: int,
+        session_log_path: str | None,
+    ) -> bool:
+        """打一把并收尾；返回 True 表示失败后已回到编队，要接着打下一把。"""
+        again = False
         with self._lock:
             axis_path = self._axis_path
         try:
             if nav is not None:
                 nav.start_watch()  # 进图前就开始看：判成败要战斗结尾的血量
-            try:
-                session_log_path = start_session_log(prefix="run")
-            except Exception:
-                logger.debug("start_session_log failed", exc_info=True)
             logger.info(
-                "=== WAA run start | version=%s (%s) | axis=%s | start_frame=%s | clock=%s | log=%s ===",
+                "=== WAA run start | version=%s (%s) | axis=%s | start_frame=%s | clock=%s"
+                " | round=%d | log=%s ===",
                 __version__,
                 VERSION_CHANNEL,
                 axis_path or "(未保存/内存轴)",
                 start_frame,
                 self._clock_pump.clock_mode,
+                round_no,
                 session_log_path or "-",
             )
-            if nav is not None:
-                with self._lock:
-                    current = self._doc or doc
-                problem = nav.round_problem(current)  # 每把开打前用当前的轴再查一次
-                if problem is not None:
-                    self._state_store.set_error(f"{problem}，自动重进不再开打")
-                    nav.request_stop(problem)
-                    return
-            with HighResTimer(1):
-                if nav is not None and start_frame is None:
-                    # 自动重进只能从蓝色演习编队开始，不靠战斗识别判断在不在战斗中
-                    if not self._start_from_squad(scheduler, doc, nav):
-                        return
-                elif start_frame is None and not self._state_store.clock().in_battle:
-                    if not self._enter_battle_from_squad(scheduler, primitives):
-                        return
-                if scheduler.stop_event.is_set():
-                    return
-                if nav is not None:
-                    nav.set_in_battle(True)
-
-                ep = self._clock_pump.entry_pause
-                if doc.settings.entry_pause.enabled and ep is not None and not ep.done:
-                    self._state_store.set_phase("等待开局抢暂停")
-                    ep_deadline = time.perf_counter() + 4.0
-                    while (
-                        not ep.done
-                        and time.perf_counter() < ep_deadline
-                        and not scheduler.stop_event.is_set()
-                    ):
-                        hybrid_sleep(0.02)
-                if scheduler.stop_event.is_set():
-                    return
-
-                if not self._wait_battle_start(scheduler):
-                    return
-
-                if doc.settings.default_2x:
-                    primitives.ensure_speed(2)
-                if doc.settings.start_pause and not scheduler.stop_event.is_set():
-                    ep_paused = bool(
-                        ep is not None
-                        and (
-                            (ep.last_event is not None and ep.last_event.paused)
-                            or (ep.pressed and not primitives.is_running())
-                        )
-                    )
-                    if ep_paused:
-                        primitives.mark_paused_trusted()
-                    elif (
-                        self._clock_pump.last_speed_white
-                        and self._state_store.clock().in_battle
-                        and primitives.is_running()
-                    ):
-                        primitives.tap_space()
-                    scheduler.pause_manual()
-                scheduler.run(start_frame=start_frame, stay_alive_on_complete=True)
+            self._play_round(scheduler, primitives, doc, start_frame, nav)
         except Exception as exc:
             logger.exception("Scheduler worker crashed: %r", exc)
             self._state_store.set_error(f"调度器异常：{exc}")
@@ -773,7 +753,11 @@ class WaaRuntime:
                 if nav.error is not None:
                     self._state_store.set_error(nav.error)
                 elif judged and nav.outcome == "failed" and not nav.stopped:
-                    self._back_to_squad(nav)
+                    again = self._back_to_squad(nav)
+                elif judged and not nav.stopped:
+                    text = "这一把成功" if nav.outcome == "success" else "这一把结果读不准"
+                    logger.info("自动重进停下：%s", text)
+                    nav.request_stop(text)
             snap = self._state_store.snapshot()
             logger.info(
                 "=== WAA run end | version=%s (%s) | phase=%s | axis=%s | error=%s ===",
@@ -783,10 +767,115 @@ class WaaRuntime:
                 axis_path or "(未保存/内存轴)",
                 snap.error or "-",
             )
-            try:
-                stop_session_log()
-            except Exception:
-                logger.debug("stop_session_log failed", exc_info=True)
+        return again
+
+    def _play_round(
+        self,
+        scheduler: AxisScheduler,
+        primitives: ActionPrimitives,
+        doc: AxisDocument,
+        start_frame: int | None,
+        nav: NavLoop | None,
+    ) -> None:
+        """进图、等开局、打轴；中途不行就直接返回，收尾交给 ``_run_round``。"""
+        if nav is not None:
+            with self._lock:
+                current = self._doc or doc
+            problem = nav.round_problem(current)  # 每把开打前用当前的轴再查一次
+            if problem is not None:
+                self._state_store.set_error(f"{problem}，自动重进不再开打")
+                nav.request_stop(problem)
+                return
+        with HighResTimer(1):
+            if nav is not None and start_frame is None:
+                # 自动重进只能从蓝色演习编队开始，不靠战斗识别判断在不在战斗中
+                if not self._start_from_squad(scheduler, doc, nav):
+                    return
+            elif start_frame is None and not self._state_store.clock().in_battle:
+                if not self._enter_battle_from_squad(scheduler, primitives):
+                    return
+            if scheduler.stop_event.is_set():
+                return
+            if nav is not None:
+                nav.set_in_battle(True)
+
+            ep = self._clock_pump.entry_pause
+            if doc.settings.entry_pause.enabled and ep is not None and not ep.done:
+                self._state_store.set_phase("等待开局抢暂停")
+                ep_deadline = time.perf_counter() + 4.0
+                while (
+                    not ep.done
+                    and time.perf_counter() < ep_deadline
+                    and not scheduler.stop_event.is_set()
+                ):
+                    hybrid_sleep(0.02)
+            if scheduler.stop_event.is_set():
+                return
+
+            if not self._wait_battle_start(scheduler):
+                return
+
+            if doc.settings.default_2x:
+                primitives.ensure_speed(2)
+            if doc.settings.start_pause and not scheduler.stop_event.is_set():
+                ep_paused = bool(
+                    ep is not None
+                    and (
+                        (ep.last_event is not None and ep.last_event.paused)
+                        or (ep.pressed and not primitives.is_running())
+                    )
+                )
+                if ep_paused:
+                    primitives.mark_paused_trusted()
+                elif (
+                    self._clock_pump.last_speed_white
+                    and self._state_store.clock().in_battle
+                    and primitives.is_running()
+                ):
+                    primitives.tap_space()
+                scheduler.pause_manual()
+            scheduler.run(start_frame=start_frame, stay_alive_on_complete=True)
+
+    def _next_round(
+        self, nav: NavLoop, round_no: int
+    ) -> tuple[AxisScheduler, ActionPrimitives, AxisDocument, RunRecorder, Any] | None:
+        """回到编队后准备下一把：新看血线程 → ``_prepare_round``（用当前的轴），登记新执行器。"""
+        if nav.stopped:
+            logger.info("自动重进停下：%s（准备下一把前）", nav.stop_reason or "用户停止")
+            return None
+        pump = self._clock_pump
+        with self._lock:
+            doc, projector = self._doc, self._current_projector
+        bus = pump.capture_bus
+        if doc is None or bus is None:
+            msg = f"自动重进准备第 {round_no} 把失败：{'没有轴' if doc is None else '没有抓屏'}"
+            logger.error(msg)
+            self._state_store.set_error(msg)
+            nav.request_stop(msg)
+            return None
+        try:
+            logger.info("自动重进：准备第 %d 把", round_no)
+            nav.next_round(RoundWatcher(NavDetector(), bus))
+            scheduler, primitives, recorder, unsub = self._prepare_round(
+                doc,
+                projector,
+                pump.hwnd,
+                bus,
+                pump.clock_mode,  # 沿用第一把的时钟模式
+                None,
+                leave_battle_is_normal=True,
+            )
+        except Exception as exc:
+            msg = f"自动重进准备第 {round_no} 把失败：{exc}"
+            logger.exception(msg)
+            self._state_store.set_error(msg)
+            nav.request_stop(msg)
+            return None
+        with self._lock:
+            self._recorder, self._recorder_unsub, self._scheduler = recorder, unsub, scheduler
+        if nav.stopped:  # 准备期间按了停止：新调度器也要停
+            scheduler.request_stop()
+        return scheduler, primitives, doc, recorder, unsub
 
     def _start_from_squad(self, scheduler: AxisScheduler, doc: AxisDocument, nav: NavLoop) -> bool:
         """自动重进：蓝色演习编队点 1 下开始行动，看到开局帧才返回 True。"""
@@ -851,8 +940,8 @@ class WaaRuntime:
             move=self._input.set_cursor,
         )
 
-    def _back_to_squad(self, nav: NavLoop) -> None:
-        """判出失败后：离开结算、进关，停在蓝色演习编队（5-6 不点开始行动，第二把是 5-7）。"""
+    def _back_to_squad(self, nav: NavLoop) -> bool:
+        """判出失败后：离开结算、进关，到蓝色演习编队；到了返回 True（接着打下一把）。"""
         bus = self._clock_pump.capture_bus
         detector = NavDetector()
         ocr = ocr_lines(self._ocr_service)  # 详情页读关卡名
@@ -863,7 +952,7 @@ class WaaRuntime:
 
         assert nav.target is not None
         self._state_store.set_phase("自动重进：离开结算、进关")
-        logger.info("自动重进：这一把失败，离开结算、进关，到蓝色演习编队停")
+        logger.info("自动重进：这一把失败，离开结算、进关，回到蓝色演习编队")
         result = back_to_squad(
             nav.target,
             self._nav_hands(nav),
@@ -875,10 +964,9 @@ class WaaRuntime:
             sleep=nav.stop_event.wait,  # 按停止立刻醒
         )
         if result.ok and result.code == "on_squad":
-            logger.info("自动重进：%s（第二把还没做，停在这里）", result.message)
-            self._state_store.set_phase("自动重进：已到编队，第二把还没做")
-            nav.request_stop("已到编队，第二把还没做")
-            return
+            logger.info("自动重进：%s，准备下一把", result.message)
+            self._state_store.set_phase("自动重进：已到编队，准备下一把")
+            return True
         if not nav.stopped:
             msg = f"自动重进回编队失败：{result.message}"
             logger.error(msg)
@@ -887,6 +975,7 @@ class WaaRuntime:
         else:
             logger.info("自动重进回编队停下：%s", nav.stop_reason or "用户停止")
         nav.request_stop(f"回编队失败：{result.message}")
+        return False
 
     def _wait_battle_start(self, scheduler: AxisScheduler, *, timeout_s: float = 4.0) -> bool:
         """从编队进新局：等到开局帧才允许执行轴；没等到就停下报错（帧号不可信）。"""
