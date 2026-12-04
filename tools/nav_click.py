@@ -10,13 +10,11 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import sys
 import threading
 import time
 from collections.abc import Callable
-from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,11 +29,9 @@ if str(ROOT) not in sys.path[:1]:
 from tools.nav_dry_run import RUNS_DIR, STOP_HOTKEY, load_levels  # noqa: E402
 from tools.nav_look import HUD_TEXT  # noqa: E402
 from tools.nav_snap import SnapError, save_png, shot_name  # noqa: E402
+from waa.engine.nav_hands import WinHands  # noqa: E402
 from waa.engine.nav_loop import capture_problem  # noqa: E402
 from waa.engine.nav_policy import (  # noqa: E402
-    REF_H,
-    REF_W,
-    Point,
     TargetError,
     missing_glyph_text,
     resolve_target,
@@ -46,76 +42,18 @@ from waa.perception.nav_detector import NavDetector, OcrLines  # noqa: E402
 from waa.platform import (  # noqa: E402
     CaptureBus,
     GlobalHotkeyManager,
-    client_rect,
     ensure_dpi_awareness,
     find_game_window,
     is_admin,
-    is_foreground,
-    mouse_click,
-    set_cursor,
 )
 from waa.resources.manager import LEVELS_PATH  # noqa: E402
 
 PERIOD_S = 0.3
 AFTER_SHOT_S = 1.0
-SETTLE_S = 0.15  # 松开后等游戏收到，再移开鼠标
-
-
-def cursor_pos() -> Point:
-    pt = wintypes.POINT()
-    if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-        raise OSError("读不到鼠标位置")
-    return pt.x, pt.y
 
 
 def ocr_lines(service: OcrService) -> OcrLines:
     return lambda img: [str(line.get("text") or "") for line in service.ocr_text_boxes(img)]
-
-
-class WinHands:
-    """真鼠标。只在 1920x1080 的游戏画面里点。"""
-
-    def __init__(
-        self,
-        hwnd: int,
-        stop: threading.Event,
-        *,
-        rect: Callable[[int], tuple[int, int, int, int]] = client_rect,
-        foreground: Callable[[int], bool] = is_foreground,
-        click: Callable[[int, int], None] = mouse_click,
-        move: Callable[[int, int], None] = set_cursor,
-        cursor: Callable[[], Point] = cursor_pos,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        self._hwnd, self._stop = hwnd, stop
-        self._rect, self._foreground = rect, foreground
-        self._click, self._move, self._cursor, self._sleep = click, move, cursor, sleep
-
-    def problem(self) -> str | None:
-        if self._stop.is_set():
-            return f"按了 {STOP_HOTKEY}"
-        if not self._foreground(self._hwnd):
-            return "游戏不在前台"
-        _x, _y, w, h = self._rect(self._hwnd)
-        if (w, h) != (REF_W, REF_H):
-            return f"游戏画面是 {w}x{h}，不是 {REF_W}x{REF_H}"
-        return None
-
-    def mouse(self) -> Point:
-        return self._cursor()
-
-    def click(self, point: Point) -> Point:
-        x, y, _w, _h = self._rect(self._hwnd)
-        at = (x + point[0], y + point[1])
-        self._click(*at)
-        self._sleep(SETTLE_S)
-        return at
-
-    def park(self) -> Point:
-        x, y, _w, h = self._rect(self._hwnd)
-        at = (x + 20, y + h - 20)  # 左下角，和打轴时停鼠标的位置一样
-        self._move(*at)
-        return at
 
 
 class Recorder:
@@ -273,7 +211,8 @@ def main(
         rec.write("start", {"code": target.code, "flow": flow.__name__})
         print(f"开始：{todo}，之后别碰鼠标。按 {STOP_HOTKEY} 立刻停")
         print(f"日志：{rec.run_dir}")
-        nav = flow(target, WinHands(hwnd, stop), on_event=rec.event)
+        hands = WinHands(hwnd, stop, stop_text=f"按了 {STOP_HOTKEY}")
+        nav = flow(target, hands, on_event=rec.event)
         ocr = None if service is None else ocr_lines(service)
         result = run_live(nav, detector, rec, bus, stop, ocr)
         rec.write(

@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import tools.nav_click as nc
+import waa.engine.nav_hands as nh
 import waa.engine.stage_nav as sn
 from waa.engine.nav_policy import BLANK_POINT, SQUAD_START_POINT, Target
 from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult, StartBattle
@@ -544,14 +545,15 @@ def test_start_on_recording(video, start, end, clicked, code):
 # ---- 验收工具 -------------------------------------------------------------
 
 
-def _win_hands(*, fg=True, size=(1920, 1080), stop=False):
+def _win_hands(*, fg=True, size=(1920, 1080), stop=False, stop_text="按了 F8"):
     log: list[tuple[str, int, int]] = []
     event = threading.Event()
     if stop:
         event.set()
-    hands = nc.WinHands(
+    hands = nh.WinHands(
         1,
         event,
+        stop_text=stop_text,
         rect=lambda _h: (100, 50, *size),
         foreground=lambda _h: fg,
         click=lambda x, y: log.append(("click", x, y)),
@@ -576,6 +578,24 @@ def test_win_hands_maps_to_screen_and_parks_bottom_left():
 def test_win_hands_refuses(kw, word):
     hands, _log = _win_hands(**kw)
     assert word in (hands.problem() or "")
+
+
+def test_win_hands_stop_text_is_given_by_caller():
+    hands, log = _win_hands(stop=True, stop_text="点了网页停止")
+    assert hands.problem() == "点了网页停止"
+    assert log == []
+
+
+def test_win_hands_stop_text_is_required():
+    with pytest.raises(TypeError):
+        nh.WinHands(1, threading.Event())  # type: ignore[call-arg]
+
+
+def test_tool_uses_moved_hands_and_says_f8():
+    assert nc.WinHands is nh.WinHands
+    src = Path(nc.__file__).read_text(encoding="utf-8")
+    assert 'stop_text=f"按了 {STOP_HOTKEY}"' in src
+    assert "class WinHands" not in src and "def cursor_pos" not in src
 
 
 @pytest.fixture
@@ -665,7 +685,10 @@ def test_run_live_stops_on_f8_and_dead_capture(tmp_path):
 
 
 def test_tool_only_uses_mouse_click_and_set_cursor():
-    src = Path(nc.__file__).read_text(encoding="utf-8")
-    for word in ("touch", "Touch", "press_key", "key_down", "SendInput", "focus_window", "8765"):
-        assert word not in src
-    assert src.count("self._click(") == 1 and src.count("self._move(") == 1
+    tool = Path(nc.__file__).read_text(encoding="utf-8")
+    hands = Path(nh.__file__).read_text(encoding="utf-8")
+    for src in (tool, hands):
+        for word in ("touch", "Touch", "press_key", "key_down", "SendInput", "focus_window", "8765"):
+            assert word not in src
+    assert hands.count("self._click(") == 1 and hands.count("self._move(") == 1
+    assert "self._click(" not in tool and "self._move(" not in tool
