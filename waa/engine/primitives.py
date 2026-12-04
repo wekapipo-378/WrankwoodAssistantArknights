@@ -544,7 +544,13 @@ class ActionPrimitives:
                 self.speed_override = want
                 return True
             self.touch.click(*self.ui_top_to_screen(*SPEED_BUTTON_RATIO), hold_ms=30)
-            hybrid_sleep(0.4)
+            # 最多等 0.4 秒，看到目标倍速就走：开局 2 倍速下干等 0.4 秒会错过第一个动作的提前量
+            deadline = time.perf_counter() + 0.4
+            while time.perf_counter() < deadline:
+                m = self._current_speed_m()
+                if m is not None and abs(m - want) < 0.5:
+                    break
+                hybrid_sleep(0.01)
             logger.debug(
                 "ensure_speed click %d: before=%s after=%s target=%d",
                 attempt + 1,

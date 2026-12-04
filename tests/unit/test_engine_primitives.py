@@ -921,3 +921,29 @@ def test_drag_card_to_tile_uniform_steps_like_main(monkeypatch: pytest.MonkeyPat
     assert waits == pytest.approx([0.05, 0.2] + [0.02] * 10 + [0.08])
 
 
+
+
+def test_ensure_speed_returns_as_soon_as_2x_shows() -> None:
+    """开局切 2 倍速：看到 2X 就返回。以前固定睡 0.4 秒，开局 2 倍速下要过掉约 24 帧，
+    第一个动作（第 30 帧）赶不上提前量，暂停落到 32 帧（run_20261204_133737）。"""
+    geom = ViewportGeometry.from_16_9(1920, 1080)
+    store = BattleStateStore()
+    store.update_tick(*_make_tick(1, speed_m=1.0, running=True))
+
+    def flip(*_a: Any) -> None:
+        def later() -> None:
+            time.sleep(0.08)
+            store.update_tick(*_make_tick(2, speed_m=2.0, running=True))
+
+        threading.Thread(target=later, daemon=True).start()
+
+    touch = MockTouch(on_click=flip)
+    prim = ActionPrimitives(
+        touch=touch, input_win32=MockInputWin32(), state_store=store, geometry=geom
+    )
+    t0 = time.perf_counter()
+    assert prim.ensure_speed(2) is True
+    elapsed = time.perf_counter() - t0
+    assert len(touch.events) == 1
+    assert elapsed < 0.25
+    assert prim.speed_override == 2

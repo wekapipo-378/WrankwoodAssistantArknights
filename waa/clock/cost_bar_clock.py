@@ -245,6 +245,10 @@ class CostBarClock:
     FRAME_RATE_MAX = 60.0
     FAIL_RELOCK_COUNT = 3
     NEG_CONFIRM_FRAMES = 2
+    # 暂停图标稳定这么久没见过「运行」，就认定游戏停着、帧号不往前推。
+    # 实机：按暂停 / 子弹步进停下后，游戏最多再走帧 0.15 秒；
+    # 误读（回费那一帧空条、进子弹时间时条帽闪亮被认成下一帧）都在暂停 0.38 秒以后。
+    PAUSED_HOLD_S = 0.3
 
     def __init__(
         self,
@@ -320,6 +324,7 @@ class CostBarClock:
             else BattleLifecycleTracker(require_hud=require_hud)
         )
         self._running: bool | None = None
+        self._last_running_t: float | None = None
 
         self._snapshot = ClockSnapshot(
             pkt_seq=0,
@@ -577,6 +582,15 @@ class CostBarClock:
         self._fail_streak = 0
         self._neg_pending = None
         self._neg_hits = 0
+        self._last_running_t = None
+
+    def _held_paused(self, running: bool | None, ts: float) -> bool:
+        """暂停图标是暂停，且已经 ``PAUSED_HOLD_S`` 秒没见过运行（没见过就不算）。"""
+        return (
+            running is False
+            and self._last_running_t is not None
+            and ts - self._last_running_t > self.PAUSED_HOLD_S
+        )
 
     def _set_rate_override_locked(self, value: float | None) -> None:
         if value is None:
@@ -1042,6 +1056,8 @@ class CostBarClock:
         with self._cond:
             if hud.running is not None:
                 self._running = hud.running
+            if hud.running is not False:
+                self._last_running_t = ts
 
             lc = self._lifecycle.update(
                 hud,
@@ -1089,6 +1105,11 @@ class CostBarClock:
                         self._warn = "费用条不可见（被遮挡或画面异常）：帧号暂时冻结"
                         self._last_delta = 0
                         self._uncertainty = 0
+                        self._reanchored_on_last_tick = False
+                    elif self._held_paused(hud.running, ts):
+                        # 游戏停着不会走帧：不拿条帽闪烁去推帧号，也不因此重锚
+                        self._last_update_t = ts
+                        self._last_delta = 0
                         self._reanchored_on_last_tick = False
                     else:
                         self._update_fp24_locked(width, cap_bright, neg_raw, ts)

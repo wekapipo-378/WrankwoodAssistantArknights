@@ -623,6 +623,73 @@ def test_start_battle_counts_from_bar_phase(make, first_phase: int):
     assert frames == list(range(first_phase, 60))
 
 
+def _feed(clock, seq: int, t: float, frame_state, *, running: bool | None, speed_m=1.0,
+          bullet=False):
+    w, cap, _neg = frame_state
+    return clock.on_tick(
+        make_tick(seq, t, bar_strip=make_bar_strip(w, cap_bright=cap),
+                  sign_roi=make_sign_roi(negative=False)),
+        make_hud(seq, t, running=running, speed_m=speed_m, bullet=bullet),
+    )
+
+
+def test_cost_bar_long_pause_ignores_cap_flicker_at_grant():
+    """实机：暂停在回费那一帧（空条）进子弹时间，条帽闪亮一下被认成下一帧，
+    之后又按看到的相位重锚，整局帧号比真实快 1 帧。暂停稳了游戏不会走帧，帧号不能动。"""
+    states = simulate_fp24_frames([(90, 100.0, False)])
+    clock = CostBarClock(rate_percent=100.0, require_hud=True)
+    clock.start_battle()
+    seq, t = 0, 1.0
+    for f in range(0, 31):  # 跑到第 30 帧（回费，空条暗帽）
+        seq += 1
+        t += 1 / 30
+        snap = _feed(clock, seq, t, states[f], running=True)
+    assert snap.frame == 30
+    # 停住 0.5 秒，然后进子弹时间：条帽闪亮一下（像第 31 帧），再暗回去
+    seq_frames = [30] * 15 + [31] + [30] * 6
+    for f in seq_frames:
+        seq += 1
+        t += 1 / 30
+        snap = _feed(clock, seq, t, states[f], running=False, bullet=True)
+        assert snap.frame == 30
+    # 恢复运行，帧号必须和费用条的真实帧一致
+    for f in range(31, 90):
+        seq += 1
+        t += 1 / 30
+        snap = _feed(clock, seq, t, states[f], running=True)
+        assert snap.frame == f
+
+
+def test_cost_bar_pause_landing_and_step_still_counted():
+    """刚按暂停（或子弹步进刚停）的 0.15 秒内游戏还会走 1~2 帧，这些必须照常记上。"""
+    states = simulate_fp24_frames([(90, 100.0, False)])
+    clock = CostBarClock(rate_percent=100.0, require_hud=True)
+    clock.start_battle()
+    seq, t = 0, 1.0
+    for f in range(0, 21):
+        seq += 1
+        t += 1 / 30
+        snap = _feed(clock, seq, t, states[f], running=True)
+    # 图标已变暂停，游戏又落了 2 帧
+    for f in (21, 22, 22, 22):
+        seq += 1
+        t += 0.05
+        snap = _feed(clock, seq, t, states[f], running=False)
+    assert snap.frame == 22
+    # 停很久之后子弹步进：图标亮一下运行，下一张图（已暂停）才看到走了 1 帧
+    for _ in range(20):
+        seq += 1
+        t += 1 / 30
+        _feed(clock, seq, t, states[22], running=False)
+    seq += 1
+    t += 1 / 30
+    _feed(clock, seq, t, states[22], running=True)
+    seq += 1
+    t += 0.1
+    snap = _feed(clock, seq, t, states[23], running=False)
+    assert snap.frame == 23
+
+
 def test_hybrid_clock_occlusion_fallback_and_seamless_recovery():
     """Master bar -> occluded 2.0s (seamless logic fallback) -> bar returns (master re-acquires)."""
     # Full ground-truth 100% DP bar sequence for 120 frames (4.0s @ 1X)
