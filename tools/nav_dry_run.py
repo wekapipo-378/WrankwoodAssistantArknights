@@ -25,11 +25,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path[:1]:
     sys.path.insert(0, str(ROOT))
 
-from tools.nav_look import BLOCKER_TEXT, KIND_TEXT  # noqa: E402
+from tools.nav_look import BLOCKER_TEXT, HUD_TEXT, KIND_TEXT  # noqa: E402
 from tools.nav_snap import SnapError, save_png, shot_name  # noqa: E402
 from waa.engine.nav_policy import (  # noqa: E402
     Confirmer,
     Decision,
+    RoundTracker,
     Target,
     TargetError,
     agrees,
@@ -53,7 +54,7 @@ STOP_HOTKEY = "F8"
 RUNS_DIR = ROOT / "out" / "nav_runs"
 PERIOD_S = 0.3
 UNKNOWN_HINT_S = 20.0
-VERDICT_TEXT = {"click": "会点", "wait": "等", "stop": "停"}
+VERDICT_TEXT = {"click": "会点", "wait": "等", "stop": "停", "done": "成功"}
 
 
 def page_text(page: NavPage) -> str:
@@ -92,6 +93,8 @@ class DryRun:
         self._out = out
         self._now = now
         self._confirmer = Confirmer()
+        self._round = RoundTracker()
+        self._seen_hud: str | None = None
         self._shown: tuple[str, Decision] | None = None
         self._unknown_since: float | None = None
         self._hinted = False
@@ -116,7 +119,10 @@ class DryRun:
 
     def feed(self, bgr: np.ndarray, t: float, extra: dict[str, Any] | None = None) -> None:
         page = self.detector.detect(bgr, ocr=self.ocr)
-        decision = decide(page, self.target)
+        self._round.feed(page, t)
+        self._watch_hud(page, bgr)
+        outcome = self._round.outcome()
+        decision = decide(page, self.target, outcome)
         self._watch_unknown(page, t)
         done = self._confirmer.feed(page.kind, decision, t)
         if done is None:
@@ -147,21 +153,44 @@ class DryRun:
                 "point": done.point,
                 "reasons": done.reasons,
                 "nodes": [(n.code, n.x, n.y, n.glyph_score) for n in page.nodes],
+                "outcome": outcome if page.kind == "settle" else None,
                 "scores": page.scores,
                 "shot": shot,
                 **(extra or {}),
             }
         )
 
+    def _watch_hud(self, page: NavPage, bgr: np.ndarray) -> None:
+        """战斗里看到的变化：看清没扣血、看到扣血，各打印一次。"""
+        if page.kind in ("map", "detail", "squad"):
+            self._seen_hud = None
+            return
+        if page.hud is None:
+            return
+        state = "leak" if self._round.leaked else page.hud
+        if state == self._seen_hud or (state == "leak" and not self._round.leaked):
+            return
+        self._seen_hud = state
+        when = self._now()
+        self._out(f"[{when:%H:%M:%S}] {HUD_TEXT[state]}")
+        h, w = bgr.shape[:2]
+        shot: str | None = shot_name(f"hud_{state}", w, h, when)
+        try:
+            save_png(bgr, self.run_dir / str(shot))
+        except SnapError as exc:
+            shot = None
+            self._out(f"  存图失败：{exc}")
+        self._write({"type": "hud", "state": state, "scores": page.scores, "shot": shot})
+
     def _watch_unknown(self, page: NavPage, t: float) -> None:
-        if page.kind != "unknown":
+        if page.kind != "unknown" or page.hud is not None:  # 战斗中不算
             self._unknown_since, self._hinted = None, False
             return
         if self._unknown_since is None:
             self._unknown_since = t
         elif not self._hinted and t - self._unknown_since >= UNKNOWN_HINT_S:
             self._hinted = True
-            self._out(f"  提示：已经连续 {UNKNOWN_HINT_S:.0f} 秒认不出画面（战斗中是正常的）")
+            self._out(f"  提示：已经连续 {UNKNOWN_HINT_S:.0f} 秒认不出画面")
             self._write({"type": "unknown_hint"})
 
 

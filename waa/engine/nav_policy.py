@@ -1,6 +1,6 @@
 """自动重进关卡的判断规则：看到什么画面，会点哪里。
 
-纯函数，只算不做：输入是 ``NavPage``（画面识别结果）和目标关，输出是「会点 / 等 / 停」。
+只算不做：输入是 ``NavPage``（画面识别结果）和目标关，输出是「会点 / 等 / 停 / 成功」。
 规则见 ``docs/stage_nav_plan.md`` 第 3~5 节。坐标都是 1920x1080。
 """
 
@@ -10,14 +10,16 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from waa.perception.nav_detector import NavDetector, NavPage, detail_problems
+from waa.perception.nav_detector import HudRead, NavDetector, NavPage, detail_problems
 
-Verdict = Literal["click", "wait", "stop"]
+Verdict = Literal["click", "wait", "stop", "done"]
+Outcome = Literal["success", "failed", "unreadable"]
 Point = tuple[int, int]
 Box = tuple[int, int, int, int]
 
 REF_W, REF_H = 1920, 1080
 CONFIRM_GAP_S = 0.25  # 两次识别至少隔这么久才算「连续两次」
+HUD_FRESH_S = 3.0  # 结算前这么久之内看清过战斗画面才算数；打赢的录像都在 2 秒内
 CONFIRM_MOVE_PX = 4  # 两次落点相差超过这么多就不算一致
 
 BLANK_POINT: Point = (1702, 68)  # 失败页、结算页的右上空白
@@ -102,14 +104,18 @@ def _click(page_kind: str, action: str, point: Point, *reasons: str) -> Decision
     return Decision("click", action, point, reasons)
 
 
-def decide(page: NavPage, target: Target) -> Decision:
-    """只看这一帧的判断；还要经过 ``Confirmer`` 连续两次一致才算数。"""
+def decide(page: NavPage, target: Target, outcome: Outcome = "unreadable") -> Decision:
+    """只看这一帧的判断（``outcome`` 是这一把的结果，只在结算页用）；还要经过 ``Confirmer`` 连续两次一致才算数。"""
     if page.kind == "unsupported":
         return _wait("画面不是 16:9")
     if page.kind == "failed":
         return _click("failed", "失败页点空白", BLANK_POINT, "认出任务失败页")
     if page.kind == "settle":
-        return _click("settle", "结算页点空白", BLANK_POINT, "认出结算页（还不会数星）")
+        if outcome == "success":
+            return Decision("done", "", None, ("没扣血打赢，停在结算页",))
+        if outcome == "failed":
+            return _click("settle", "结算页点空白", BLANK_POINT, "这一把失败，继续下一把")
+        return _stop("这一把结果读不准（没看清战斗结尾的血量）")
     if page.kind == "map":
         hits = [n for n in page.nodes if n.code == target.code]
         if len(hits) == 1:
@@ -138,6 +144,58 @@ def agrees(a: Decision, b: Decision) -> bool:
     if a.point is None or b.point is None:
         return a.point == b.point
     return all(abs(p - q) <= CONFIRM_MOVE_PX for p, q in zip(a.point, b.point, strict=True))
+
+
+class RoundTracker:
+    """记住这一把：战斗里扣没扣血、有没有失败页。每种都要连续两次才算数。"""
+
+    def __init__(self) -> None:
+        self.leaked = False
+        self.failed = False
+        self._failed_glimpse = False  # 失败页只闪过一次：不敢说失败，更不能说成功
+        self._reset_hits = 0
+        self._failed_hits = 0
+        self._reads: list[tuple[float, HudRead]] = []  # 最近两次看清的
+        self._settle_at: float | None = None
+
+    def _reset(self) -> None:
+        self.leaked = self.failed = False
+        self._failed_hits = 0
+        self._failed_glimpse = False
+        self._reads = []
+        self._settle_at = None
+
+    def feed(self, page: NavPage, t: float) -> None:
+        # 回到地图、详情、编队 = 上一把翻篇
+        self._reset_hits = self._reset_hits + 1 if page.kind in ("map", "detail", "squad") else 0
+        if self._reset_hits >= 2:
+            self._reset()
+            return
+        self._failed_hits = self._failed_hits + 1 if page.kind == "failed" else 0
+        self._failed_glimpse = self._failed_glimpse or page.kind == "failed"
+        if self._failed_hits >= 2:
+            self.failed = True
+        if self._settle_at is None and (page.kind == "settle" or page.blocker == "save_proxy"):
+            self._settle_at = t
+        if page.hud is not None:
+            self._settle_at = None  # 还在打，刚才的「结算」是看错了
+            self._reads = [*self._reads[-1:], (t, page.hud)]
+            if [r for _t, r in self._reads] == ["leak", "leak"]:
+                self.leaked = True
+
+    def outcome(self) -> Outcome:
+        """结算页上问：这一把算什么。"""
+        if self.failed:
+            return "failed"
+        if self._settle_at is None or len(self._reads) < 2 or self._failed_glimpse:
+            return "unreadable"
+        if self._settle_at - self._reads[-1][0] > HUD_FRESH_S:
+            return "unreadable"
+        last = {r for _t, r in self._reads}
+        if last == {"leak"}:
+            return "failed"
+        # 扣血标记会一直留着：以前见过、最后却没有，说明哪次看错了
+        return "success" if last == {"clean"} and not self.leaked else "unreadable"
 
 
 class Confirmer:

@@ -49,12 +49,12 @@ def _rows(dry: dr.DryRun) -> list[dict]:
 
 
 def test_prints_only_after_two_reads_and_only_on_change(tmp_path):
-    dry, det, lines = _dry(tmp_path, NavPage("settle"))
+    dry, det, lines = _dry(tmp_path, NavPage("failed"))
     dry.feed(FRAME, 0.0)
     assert lines == []
     for i in range(1, 6):
         dry.feed(FRAME, i * 0.3, {"foreground": True, "mouse": (3, 4)})
-    assert len(lines) == 1 and "会点：结算页点空白" in lines[0]
+    assert len(lines) == 1 and "会点：失败页点空白" in lines[0]
     det.page = NavPage("map", nodes=(MapNode("1-7", 959, 338, 0.9, 0.9),))
     dry.feed(FRAME, 2.0)
     dry.feed(FRAME, 2.3)
@@ -62,11 +62,11 @@ def test_prints_only_after_two_reads_and_only_on_change(tmp_path):
     dry.close()
 
     rows = [r for r in _rows(dry) if r["type"] == "decision"]
-    assert [r["page"] for r in rows] == ["settle", "map"]
+    assert [r["page"] for r in rows] == ["failed", "map"]
     assert rows[0]["foreground"] is True and rows[0]["mouse"] == [3, 4]
     for r in rows:
         assert (dry.run_dir / r["shot"]).is_file()
-    assert dry.clicks == [("settle", "结算页点空白"), ("map", "点目标关")]
+    assert dry.clicks == [("failed", "失败页点空白"), ("map", "点目标关")]
 
 
 def test_flicker_between_pages_prints_nothing(tmp_path):
@@ -119,12 +119,43 @@ def test_save_failure_does_not_stop_the_run(tmp_path, monkeypatch):
         raise dr.SnapError("磁盘满")
 
     monkeypatch.setattr(dr, "save_png", boom)
-    dry, _det, lines = _dry(tmp_path, NavPage("settle"))
+    dry, _det, lines = _dry(tmp_path, NavPage("failed"))
     dry.feed(FRAME, 0.0)
     dry.feed(FRAME, 0.3)
     dry.close()
     assert "会点" in lines[0] and "磁盘满" in lines[1]
     assert _rows(dry)[-1]["shot"] is None
+
+
+def test_battle_result_is_printed_and_logged(tmp_path):
+    dry, det, lines = _dry(tmp_path, NavPage("unknown", hud="clean"))
+    t = 0.0
+
+    def play(page: NavPage, n: int = 3) -> None:
+        nonlocal t
+        det.page = page
+        for _ in range(n):
+            dry.feed(FRAME, t)
+            t += 0.3
+
+    play(NavPage("unknown", hud="clean"), 80)
+    assert sum("没扣血" in x for x in lines) == 1
+    assert not any("认不出画面" in x and "提示" in x for x in lines)  # 战斗中不提示
+    play(NavPage("settle"))
+    assert "成功" in lines[-1] and dry.clicks == []
+    play(NavPage("map", nodes=(MapNode("1-7", 959, 338, 0.9, 0.9),)))
+    play(NavPage("unknown", hud="clean"))
+    play(NavPage("unknown", hud="leak"), 1)
+    assert "扣过血" not in lines[-1]  # 只看到一次不算
+    play(NavPage("unknown", hud="leak"))
+    assert sum("扣过血" in x for x in lines) == 1
+    play(NavPage("settle"))
+    assert "会点：结算页点空白" in lines[-1]
+    dry.close()
+    rows = _rows(dry)
+    assert [r["state"] for r in rows if r["type"] == "hud"] == ["clean", "clean", "leak"]
+    settles = [r["outcome"] for r in rows if r.get("page") == "settle"]
+    assert settles == ["success", "failed"]
 
 
 class _Bus:
@@ -216,7 +247,7 @@ def _run_frames(real, tmp_path, frames, target: Target = T) -> dr.DryRun:
         ("A5_20261202_150229", None),  # 1-10 详情
         ("A4_20261202_150259", None),  # 地图上没有 1-7
         ("A5_20261202_150307", None),
-        ("A8_", "结算页点空白"),
+        ("A8_", None),  # 只有结算页，没看过战斗
         ("A9_", "失败页点空白"),
         ("A10_20261202_150402", None),  # 突袭详情
         ("A10-普通", None),
@@ -253,6 +284,28 @@ def test_v1_whole_loop(real, tmp_path):
     dry = _run_frames(real, tmp_path, _video_frames("V1.mp4", secs))
     kinds = [k for i, (k, _a) in enumerate(dry.clicks) if i == 0 or dry.clicks[i - 1][0] != k]
     assert kinds == ["settle", "map", "detail", "squad", "failed", "settle", "map"]
+
+
+@pytest.mark.parametrize(
+    ("video", "start", "end", "outcome"),
+    [
+        ("V1.mp4", 6.0, 16.0, "failed"),  # 漏怪打赢，两星
+        ("R5_DS-6.mp4", 44.0, 60.0, "success"),  # 正式三星，中间有保存代理弹窗
+        ("R6_DS-6.mp4", 22.0, 33.0, "failed"),  # 没扣血但放弃了
+    ],
+)
+def test_round_outcome_in_recordings(real, tmp_path, video, start, end, outcome):
+    secs = [start + i * 0.3 for i in range(int((end - start) / 0.3))]
+    dry = _run_frames(real, tmp_path, _video_frames(video, secs))
+    assert dry._round.outcome() == outcome
+
+
+@pytest.mark.parametrize("phase", [0.0, 0.05, 0.1, 0.15, 0.2, 0.25])
+def test_quickly_skipped_failed_page_is_never_success(real, tmp_path, phase):
+    """R6：放弃后失败页很快被点掉，不管从哪一刻开始采样，都不能判成功。"""
+    secs = [22.0 + phase + i * 0.3 for i in range(37)]
+    dry = _run_frames(real, tmp_path, _video_frames("R6_DS-6.mp4", secs))
+    assert dry._round.outcome() != "success"
 
 
 @pytest.mark.parametrize(

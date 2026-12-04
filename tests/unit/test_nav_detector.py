@@ -83,6 +83,15 @@ def test_single_page_is_recognized_and_two_at_once_is_unknown(detector):
     assert detector.detect(_paste("btn_start")).kind == "unknown"
 
 
+def test_hud_reading_needs_a_clear_hud(detector):
+    assert detector.detect(_paste("hud_enemy")).hud == "clean"
+    page = detector.detect(_paste("hud_enemy", "hud_leak"))
+    assert (page.kind, page.hud) == ("unknown", "leak")
+    assert detector.detect(_paste("hud_leak")).hud is None  # 没有 HUD 不算
+    assert detector.detect(_paste("settle", "hud_enemy")).hud is None  # 菜单上不算
+    assert nd.read_hud({"hud_enemy": 0.9, "hud_leak": 0.7}) is None  # 像又不像
+
+
 def _bars(*items: tuple[int, int, int, int]) -> np.ndarray:
     img = np.zeros((54, 300), np.uint8)
     for x, y, w, h in items:
@@ -378,6 +387,22 @@ def test_overlays_in_recordings(detector, video, seconds, kind, blocker):
         assert (page.kind, page.blocker) == (kind, blocker), sec
 
 
+@pytest.mark.parametrize(
+    ("video", "seconds", "hud"),
+    [
+        ("V1", [0.5, 4.0, 8.5, 10.5], "leak"),
+        ("V1", [29.0, 30.0, 31.5], "clean"),
+        ("V1", [12.3, 15.0, 18.5, 19.8, 21.2, 23.0, 32.5, 33.5], None),
+        ("R5_DS-6", [5.0, 20.0, 40.0, 48.0], "clean"),  # 正式、代理
+        ("R5_DS-6", [23.7, 53.0], None),  # 齿轮弹窗、结算
+        ("R6_DS-6", [15.0, 24.0], "clean"),
+    ],
+)
+def test_hud_in_recordings(detector, video, seconds, hud):
+    for sec, frame in zip(seconds, _frames(video, seconds), strict=True):
+        assert detector.detect(frame).hud == hud, sec
+
+
 @pytest.mark.parametrize("prefix", ["A4_20261202_150259", "A5_20261202_150307"])
 def test_map_under_quick_menu_is_unknown(detector, prefix):
     """快捷菜单盖住上面三分之一，底下的关卡和章节条还看得见。"""
@@ -413,6 +438,8 @@ def test_nav_look_describes_every_kind(detector):
         text = nav_look.describe(nd.NavPage("unknown", blocker=blocker))
         assert nav_look.BLOCKER_TEXT[blocker] in text[1]
     assert set(nav_look.BLOCKER_TEXT) == set(nd.Blocker.__args__)
+    for hud, word in nav_look.HUD_TEXT.items():
+        assert word in "\n".join(nav_look.describe(nd.NavPage("unknown", hud=hud)))
     squad = nd.NavPage("squad", squad_mode=None)
     assert "认不出" in nav_look.describe(squad)[1]
 

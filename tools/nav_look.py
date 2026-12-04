@@ -44,6 +44,9 @@ BLOCKER_TEXT = {
 MODE_TEXT = {"normal": "普通", "practice": "演习", "raid": "突袭", None: "认不出"}
 
 
+HUD_TEXT = {"clean": "战斗中，没扣血", "leak": "战斗中，扣过血"}
+
+
 def _yes_no(value: bool | None, yes: str, no: str) -> str:
     return "认不出/没有" if value is None else (yes if value else no)
 
@@ -52,6 +55,8 @@ def describe(page: NavPage) -> list[str]:
     lines = [f"画面：{KIND_TEXT[page.kind]}"]
     if page.blocker is not None:
         lines.append(f"  原因：{BLOCKER_TEXT[page.blocker]}")
+    if page.hud is not None:
+        lines.append(f"  {HUD_TEXT[page.hud]}")
     if page.kind == "map":
         for n in page.nodes:
             lines.append(

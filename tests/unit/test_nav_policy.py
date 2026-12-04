@@ -7,7 +7,14 @@ from pathlib import Path
 import pytest
 
 import waa.engine.nav_policy as np_
-from waa.engine.nav_policy import Confirmer, Decision, Target, TargetError, decide
+from waa.engine.nav_policy import (
+    Confirmer,
+    Decision,
+    RoundTracker,
+    Target,
+    TargetError,
+    decide,
+)
 from waa.perception.nav_detector import DetailInfo, MapNode, NavDetector, NavPage
 
 T = Target("1-7", "暴君")
@@ -36,7 +43,6 @@ def _detail(**kw) -> NavPage:
     ("page", "action", "point"),
     [
         (NavPage("failed"), "失败页点空白", np_.BLANK_POINT),
-        (NavPage("settle"), "结算页点空白", np_.BLANK_POINT),
         (NavPage("map", nodes=(_node("1-6", 245, 518), _node("1-7"))), "点目标关", (959, 338)),
         (_detail(), "点演习", (1340, 985)),
         (NavPage("squad", squad_mode="practice"), "编队点开始行动", np_.SQUAD_START_POINT),
@@ -118,6 +124,70 @@ def test_node_inside_forbidden_zone_is_refused(at):
 def test_practice_point_is_far_from_neighbours():
     x, _y = np_.PRACTICE_POINT
     assert x - 1246 >= 90 and 1556 - x >= 90
+
+
+# ---- 这一把算什么 ---------------------------------------------------------
+
+
+def test_settle_depends_on_outcome():
+    page = NavPage("settle")
+    d = decide(page, T, "failed")
+    assert (d.verdict, d.action, d.point) == ("click", "结算页点空白", np_.BLANK_POINT)
+    for outcome, verdict in (("success", "done"), ("unreadable", "stop")):
+        d = decide(page, T, outcome)
+        assert (d.verdict, d.point, d.action) == (verdict, None, "")
+    assert decide(page, T).verdict == "stop"  # 没说结果就不许点
+
+
+CLEAN = NavPage("unknown", hud="clean")
+LEAK = NavPage("unknown", hud="leak")
+BLIND = NavPage("unknown")
+FAILED = NavPage("failed")
+SETTLE = NavPage("settle")
+SAVE = NavPage("unknown", blocker="save_proxy")
+MAP = NavPage("map", nodes=(_node("1-7"),))
+
+
+def _outcome(*pages: NavPage, gap: float = 0.3) -> str:
+    r = RoundTracker()
+    for i, p in enumerate(pages):
+        r.feed(p, i * gap)
+    return r.outcome()
+
+
+@pytest.mark.parametrize(
+    ("pages", "want"),
+    [
+        ([CLEAN, CLEAN, BLIND, SETTLE], "success"),
+        ([CLEAN, CLEAN, BLIND, SAVE, SAVE, SETTLE], "success"),
+        ([CLEAN, LEAK, LEAK, BLIND, SETTLE], "failed"),
+        ([CLEAN, CLEAN, FAILED, FAILED, BLIND, SETTLE], "failed"),
+        ([FAILED, FAILED, BLIND, SETTLE], "failed"),  # 看到失败页就够了
+        ([CLEAN, CLEAN, FAILED, BLIND, SETTLE], "unreadable"),  # 失败页只闪一次也不能算成功
+        ([SETTLE, SETTLE], "unreadable"),  # 在结算页才启动
+        ([BLIND, SETTLE], "unreadable"),
+        ([CLEAN, SETTLE], "unreadable"),  # 只看清一次
+        ([CLEAN, LEAK, BLIND, SETTLE], "unreadable"),  # 最后一刻才出现，只看到一次
+        ([LEAK, LEAK, CLEAN, CLEAN, SETTLE], "unreadable"),  # 自相矛盾
+        ([CLEAN, CLEAN, SETTLE, LEAK, LEAK, BLIND, SETTLE], "failed"),  # 中途误认结算
+        ([LEAK, LEAK, SETTLE, MAP, MAP, CLEAN, CLEAN, SETTLE], "success"),  # 翻篇
+        ([LEAK, LEAK, SETTLE, MAP, MAP, BLIND, SETTLE], "unreadable"),
+        ([CLEAN, CLEAN], "unreadable"),  # 还没到结算
+    ],
+)
+def test_round_outcome(pages, want):
+    assert _outcome(*pages) == want
+
+
+def test_stale_hud_is_unreadable():
+    r = RoundTracker()
+    for t, p in ((0.0, CLEAN), (0.3, CLEAN), (3.2, SETTLE), (30.0, SETTLE)):
+        r.feed(p, t)
+    assert r.outcome() == "success"  # 在结算页停多久都不影响
+    r = RoundTracker()
+    for t, p in ((0.0, CLEAN), (0.3, CLEAN), (3.4, SETTLE)):
+        r.feed(p, t)
+    assert r.outcome() == "unreadable"
 
 
 # ---- 连续两次一致 ---------------------------------------------------------

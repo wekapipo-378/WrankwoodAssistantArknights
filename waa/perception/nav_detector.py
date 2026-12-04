@@ -23,6 +23,7 @@ Difficulty = Literal["normal", "raid"]
 SquadMode = Literal["normal", "practice", "raid"]
 Blocker = Literal["quick_menu", "story_drawer", "save_proxy", "fixed_squad"]
 GlyphSet = Literal["map", "detail"]
+HudRead = Literal["clean", "leak"]  # 战斗中：没扣血 / 扣过血
 Box = tuple[int, int, int, int]
 OcrLines = Callable[[np.ndarray], list[str]]
 
@@ -41,14 +42,20 @@ PATCH_BOXES: dict[str, Box] = {
     "btn_normal_difficulty": (1010, 955, 1180, 1025),  # 普通难度（只有突袭页有）
     "proxy_off": (1640, 865, 1780, 915),  # 代理指挥（没勾 / 锁着）
     "btn_info": (590, 26, 660, 92),  # 左上 ⓘ，快捷菜单拉下时被盖住
+    "hud_enemy": (722, 8, 800, 76),  # 战斗上方的 ENEMY 图标
+    "hud_leak": (1240, 16, 1300, 50),  # 扣血后血量右边的「盾牌 ×」
 }
 PATCH_PAD = 8
 PATCH_MIN = 0.90
 # 同一块按钮的两种文字（开始行动 / 开始突袭）互认分是 0.67，要拉开差距才算
 PATCH_MARGIN = 0.15
 # 章节条是半透明的，底色随背景变，只比文字轮廓：地图最低 0.91，其它画面最高 0.32
-EDGE_PATCHES = frozenset({"chapter_bar"})
+# HUD 背景是地图、低血量时整条变红，也只比轮廓
+EDGE_PATCHES = frozenset({"chapter_bar", "hud_enemy", "hud_leak"})
 CHAPTER_BAR_MIN = 0.80
+HUD_MIN = 0.80  # 清楚的 HUD 0.85 以上，淡入淡出 0.57~0.69，其它画面不到 0.45
+LEAK_MIN = 0.80  # 扣过血最低 0.95
+CLEAN_MAX = 0.55  # 没扣血最高 0.40；夹在中间算看不清
 
 # 底下的画面认得出，但上面盖着东西，一律算「未知」：
 BTN_INFO_MIN = 0.80  # 地图上没盖快捷菜单 0.94 以上，盖着最高 0.49
@@ -123,6 +130,7 @@ class NavPage:
     detail: DetailInfo | None = None
     squad_mode: SquadMode | None = None
     blocker: Blocker | None = None  # 因为盖着什么才算「未知」
+    hud: HudRead | None = None  # 战斗画面看得清时才有；战斗中 kind 是「未知」
     scores: dict[str, float] = field(default_factory=dict)
 
 
@@ -366,7 +374,9 @@ class NavDetector:
             hits.append("detail")
         if scores["squad"] >= START_DEFAULT_THRESHOLD:
             hits.append("squad")
-        if len(hits) != 1:  # 一个都不像，或者同时像两个
+        if not hits:
+            return NavPage("unknown", hud=read_hud(scores), scores=scores)
+        if len(hits) != 1:  # 同时像两个
             return NavPage("unknown", scores=scores)
 
         kind = hits[0]
@@ -480,6 +490,15 @@ class NavDetector:
         if is_blue != (mode == "practice"):  # 图案和颜色对不上
             return None
         return mode
+
+
+def read_hud(scores: dict[str, float]) -> HudRead | None:
+    """战斗上方有没有扣血标记；HUD 不清楚、或标记像又不像，返回 None。"""
+    if scores["hud_enemy"] < HUD_MIN:
+        return None
+    if scores["hud_leak"] >= LEAK_MIN:
+        return "leak"
+    return "clean" if scores["hud_leak"] <= CLEAN_MAX else None
 
 
 def find_blocker(
