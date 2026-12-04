@@ -13,7 +13,7 @@ import pytest
 import tools.nav_click as nc
 import waa.engine.nav_hands as nh
 import waa.engine.stage_nav as sn
-from waa.engine.nav_policy import BLANK_POINT, SQUAD_START_POINT, Target
+from waa.engine.nav_policy import BLANK_POINT, SQUAD_START_POINT, RoundTracker, Target
 from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult, StartBattle
 from waa.perception import OcrService
 from waa.perception.nav_detector import DetailInfo, MapNode, NavDetector, NavPage
@@ -692,3 +692,48 @@ def test_tool_only_uses_mouse_click_and_set_cursor():
             assert word not in src
     assert hands.count("self._click(") == 1 and hands.count("self._move(") == 1
     assert "self._click(" not in tool and "self._move(" not in tool
+
+
+# ---- 5-6：接着用打的时候那份血量记录、接着看鼠标 ----------------------------
+
+
+def _failed_tracker() -> RoundTracker:
+    tracker = RoundTracker()
+    for i, page in enumerate([CLEAN, CLEAN, FAILED, FAILED]):
+        tracker.feed(page, i * 0.3)
+    return tracker
+
+
+def test_leave_with_tracker_skips_battle_wait():
+    r = _Run()
+    r.nav = LeaveBattle(T, r.hands, tracker=_failed_tracker())
+    r.play(FAILED, 3).play(BLIND, 1.5).play(SETTLE, 3).play(BLIND, 2).play(MAP, 2)
+    assert r.nav.clicked == ["失败页点空白", "结算页点空白"]
+    assert r.code() == "on_map"
+
+
+def test_leave_with_clean_tracker_is_success_no_click():
+    tracker = RoundTracker()
+    for i in range(3):
+        tracker.feed(CLEAN, i * 0.3)
+    r = _Run()
+    r.t = 1.0
+    r.nav = LeaveBattle(T, r.hands, tracker=tracker)
+    r.play(SETTLE, 10)
+    assert r.hands.clicks == [] and r.code() == "success"
+
+
+def test_enter_keeps_watching_parked_mouse():
+    r = _Run(EnterStage)
+    r.nav = EnterStage(T, r.hands, parked=PARK)
+    r.hands.pos = (PARK[0] + 40, PARK[1])  # 两段之间用户动了鼠标
+    r.play(MAP, 3)
+    assert r.hands.clicks == [] and r.code() == "user_mouse"
+
+
+def test_enter_parked_mouse_still_clicks():
+    r = _Run(EnterStage)
+    r.nav = EnterStage(T, r.hands, parked=PARK)
+    r.hands.pos = PARK
+    r.play(MAP, 3)
+    assert r.nav.clicked == ["点目标关"]

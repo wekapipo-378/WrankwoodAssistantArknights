@@ -72,7 +72,9 @@ class _ClickFlow:
         hands: NavHands,
         *,
         on_event: Callable[[str, dict[str, Any]], None] = lambda _name, _data: None,
+        parked: Point | None = None,
     ) -> None:
+        """``parked``：上一段流程把鼠标停在哪；给了就从一开始盯着它，动了就停。"""
         self.target = target
         self.clicked: list[str] = []
         self._hands = hands
@@ -85,12 +87,17 @@ class _ClickFlow:
         self._held_since: float | None = None  # 只差鼠标静止，从什么时候开始等的
         self._mouse_at: Point | None = None
         self._mouse_since = 0.0
-        self._parked: Point | None = None
+        self._parked = parked
         self._pending: str | None = None  # 点过之后还没离开的画面
         self._left_hits = 0
         self._click_at = 0.0
         self._bad_kind: str | None = None  # 连着不对的画面
         self._bad_since = 0.0
+
+    @property
+    def parked(self) -> Point | None:
+        """点完后鼠标停的位置；还没点过是 None（或上一段交过来的位置）。"""
+        return self._parked
 
     def feed(self, page: NavPage, t: float) -> NavResult | None:
         raise NotImplementedError
@@ -201,7 +208,11 @@ class _ClickFlow:
 
 
 class LeaveBattle(_ClickFlow):
-    """从战斗里开始看，一直到离开结算、认到地图。每帧 ``feed`` 一次，返回结果就结束。"""
+    """从战斗里开始看，一直到离开结算、认到地图。每帧 ``feed`` 一次，返回结果就结束。
+
+    ``tracker``：打的时候看血线程那份记录（5-6）。给了就算已经在这一把里，不再等战斗画面；
+    看血线程要先停掉，之后只有这里喂它。
+    """
 
     allowed = LEAVE_ACTIONS
 
@@ -210,11 +221,12 @@ class LeaveBattle(_ClickFlow):
         target: Target,
         hands: NavHands,
         *,
+        tracker: RoundTracker | None = None,
         on_event: Callable[[str, dict[str, Any]], None] = lambda _name, _data: None,
     ) -> None:
         super().__init__(target, hands, on_event=on_event)
-        self._round = RoundTracker()
-        self._in_round = False
+        self._round = tracker if tracker is not None else RoundTracker()
+        self._in_round = tracker is not None
 
     @property
     def in_round(self) -> bool:

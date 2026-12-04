@@ -10,13 +10,16 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import cv2
 import numpy as np
 
 from ..paths import asset_path
 from .stage_detector import START_DEFAULT_THRESHOLD, start_screen_score
+
+if TYPE_CHECKING:
+    from .ocr_service import OcrService
 
 PageKind = Literal["settle", "failed", "map", "detail", "squad", "unknown", "unsupported"]
 Difficulty = Literal["normal", "raid"]
@@ -26,6 +29,11 @@ GlyphSet = Literal["map", "detail"]
 HudRead = Literal["clean", "leak"]  # 战斗中：没扣血 / 扣过血
 Box = tuple[int, int, int, int]
 OcrLines = Callable[[np.ndarray], list[str]]
+
+
+def ocr_lines(service: OcrService) -> OcrLines:
+    """把 WAA 的文字识别包成详情页读关卡名要的样子：小图进，文字行出。"""
+    return lambda img: [str(line.get("text") or "") for line in service.ocr_text_boxes(img)]
 
 REF_W, REF_H = 1920, 1080
 ASPECT_TOLERANCE = 0.012

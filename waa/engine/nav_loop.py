@@ -1,4 +1,4 @@
-"""自动重进的循环外壳（5-5c：只打一把，打完看结算判成败，不重进）。
+"""自动重进的循环外壳：打完看结算判成败；判出失败就离开结算、进关，停在蓝色编队（5-6）。
 
 循环有自己的停止标志：调度器正常离开战斗时也会置 ``stop_event``，不能拿它判断用户停止。
 看血线程只看不点、不 OCR；判结果要等调度器真正退出、收尾做完，再等结算稳定。
@@ -14,7 +14,14 @@ from typing import TYPE_CHECKING, Any
 
 from .nav_policy import Outcome, RoundTracker, Target
 from .scheduler import EXIT_REASON_TEXT
-from .stage_nav import MOUSE_TOLERANCE_PX, NavHands, NavResult, StartBattle
+from .stage_nav import (
+    MOUSE_TOLERANCE_PX,
+    EnterStage,
+    LeaveBattle,
+    NavHands,
+    NavResult,
+    StartBattle,
+)
 
 if TYPE_CHECKING:
     from waa.perception.nav_detector import NavDetector, NavPage
@@ -29,6 +36,7 @@ ICON_WAIT_S = 0.5  # 开局暂停从 IDLE 变成 ICON 最多等这么久
 START_FRAME_WAIT_S = 15.0  # 点完开始行动最多等这么久看到开局帧
 LOOK_PERIOD_S = 0.1  # 编队页多久看一次
 START_POLL_S = 0.005  # 点完多久查一次开局帧：和老进图一样快，晚了轴的第一个动作会晚帧
+TRIP_LOOK_S = 0.3  # 离开结算、进关时多久看一次画面（和验收工具一样）
 OUTCOME_TEXT: dict[str, str] = {
     "success": "成功（没扣血）",
     "failed": "失败",
@@ -119,6 +127,10 @@ class RoundWatcher:
         with self._lock:
             self._tracker.feed(page, t)
 
+    @property
+    def tracker(self) -> RoundTracker:
+        return self._tracker
+
     def ready(self, now: float) -> Outcome | None:
         """结果定下来了就返回；还要等就返回 None。"""
         with self._lock:
@@ -184,6 +196,11 @@ class NavLoop:
     def start_watch(self) -> None:
         self.watcher.start()
 
+    @property
+    def tracker(self) -> RoundTracker:
+        """看血线程那份记录；看血线程停了之后才能交给 ``LeaveBattle`` 接着喂。"""
+        return self.watcher.tracker
+
     def finish_round(self, exit_reason: str | None) -> bool:
         """调度器真正退出、收尾做完之后调用；返回 True 表示正常打完并判出了结果。"""
         try:
@@ -215,7 +232,7 @@ class NavLoop:
             got = self.watcher.ready(now)
             if got is not None:
                 self.outcome = got
-                logger.info("自动重进：这一把结果：%s（5-5c 只打一把，不重进）", OUTCOME_TEXT[got])
+                logger.info("自动重进：这一把结果：%s", OUTCOME_TEXT[got])
                 return True
             if now >= deadline:
                 self.outcome = "unreadable"
@@ -335,3 +352,52 @@ def start_from_squad(
             continue
         disarm()
         return result
+
+
+def back_to_squad(
+    target: Target,
+    hands: NavHands,
+    *,
+    tracker: RoundTracker,
+    look: Callable[[], NavPage | None],
+    capture: Callable[[], str | None],
+    stopped: Callable[[], bool],
+    on_event: Callable[[str, dict[str, Any]], None] = lambda _name, _data: None,
+    clock: Callable[[], float] = time.perf_counter,
+    sleep: Callable[[float], None] = time.sleep,
+) -> NavResult:
+    """判出失败之后：离开结算（失败页、结算页各 1 下）→ 进关（目标关、演习各 1 下），
+    认到蓝色演习编队就停，不点开始行动。最多 4 下，不补点。
+
+    调度器退出、收尾做完、看血线程停了之后才能叫。``tracker`` 是这一把看血的记录，
+    ``LeaveBattle`` 接着用它判成败、决定点不点。进关时接着盯离开结算时鼠标停的位置。
+    """
+    leave = LeaveBattle(target, hands, tracker=tracker, on_event=on_event)
+    result = _drive(leave, look=look, capture=capture, stopped=stopped, clock=clock, sleep=sleep)
+    if not result.ok or result.code != "on_map":
+        return result
+    enter = EnterStage(target, hands, on_event=on_event, parked=leave.parked)
+    return _drive(enter, look=look, capture=capture, stopped=stopped, clock=clock, sleep=sleep)
+
+
+def _drive(
+    flow: LeaveBattle | EnterStage,
+    *,
+    look: Callable[[], NavPage | None],
+    capture: Callable[[], str | None],
+    stopped: Callable[[], bool],
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> NavResult:
+    while True:
+        if stopped():
+            return NavResult(False, "stopped", "自动重进已停")
+        problem = capture()
+        if problem is not None:
+            return NavResult(False, "capture", problem)
+        page = look()
+        if page is not None:
+            result = flow.feed(page, clock())
+            if result is not None:
+                return result
+        sleep(TRIP_LOOK_S)

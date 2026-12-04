@@ -38,7 +38,7 @@ from waa.engine.nav_policy import (  # noqa: E402
 )
 from waa.engine.stage_nav import EnterStage, LeaveBattle, NavResult, StartBattle  # noqa: E402
 from waa.perception import OcrService  # noqa: E402
-from waa.perception.nav_detector import NavDetector, OcrLines  # noqa: E402
+from waa.perception.nav_detector import NavDetector, OcrLines, ocr_lines  # noqa: E402
 from waa.platform import (  # noqa: E402
     CaptureBus,
     GlobalHotkeyManager,
@@ -50,10 +50,6 @@ from waa.resources.manager import LEVELS_PATH  # noqa: E402
 
 PERIOD_S = 0.3
 AFTER_SHOT_S = 1.0
-
-
-def ocr_lines(service: OcrService) -> OcrLines:
-    return lambda img: [str(line.get("text") or "") for line in service.ocr_text_boxes(img)]
 
 
 class Recorder:

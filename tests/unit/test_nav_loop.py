@@ -1,4 +1,4 @@
-"""步骤 5-5b / 5-5c / 5-5d：自动重进的循环外壳（只打一把）、看血线程判结果、F8 / F5 / F6。"""
+"""步骤 5-5b / 5-5c / 5-5d / 5-6：自动重进的循环外壳（只打一把）、看血线程判结果、F8 / F5 / F6。"""
 
 from __future__ import annotations
 
@@ -61,6 +61,7 @@ class _FakeWatcher:
         self.calls: list[str] = []
         self.error = error
         self._outcome = outcome
+        self.tracker = object()  # 5-6：交给 LeaveBattle 的那份血量记录
 
     def start(self) -> None:
         self.calls.append("start")
@@ -1230,3 +1231,205 @@ def test_after_click_polls_start_frame_fast() -> None:
     s.sleep = spy  # type: ignore[method-assign]
     assert s.run().ok
     assert waits and max(waits) <= 0.005
+
+
+# ---- 5-6：判出失败后离开结算、进关，停在蓝色编队 ----
+
+from waa.engine.nav_loop import back_to_squad  # noqa: E402
+from waa.engine.nav_policy import RoundTracker  # noqa: E402
+from waa.perception.nav_detector import DetailInfo, MapNode  # noqa: E402
+
+FAILED_P = NavPage("failed")
+SETTLE_P = NavPage("settle")
+MAP_P = NavPage("map", nodes=(MapNode("1-7", 959, 338, 0.9, 0.9),))
+DETAIL_P = NavPage("detail", detail=DetailInfo("1-7", 0.9, "暴君", "normal", True, False))
+TRIP = [FAILED_P, SETTLE_P, MAP_P, DETAIL_P, SQUAD]  # 每点一下走到下一个画面
+
+
+class _Trip:
+    """假游戏：每点一下换到下一个画面；时间由 sleep 推进。"""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+        self.pos = (700, 500)
+        self.clicks: list[tuple[int, int]] = []
+        self.blocked: str | None = None
+        self.stop = False
+        self.capture: str | None = None
+        self.pages = list(TRIP)
+        self.after_click: Any = None
+        self.events: list[str] = []
+
+    def problem(self) -> str | None:
+        return self.blocked
+
+    def mouse(self) -> tuple[int, int]:
+        return self.pos
+
+    def click(self, point: tuple[int, int]) -> tuple[int, int]:
+        self.clicks.append(point)
+        self.pos = point
+        self.pages.pop(0)
+        if self.after_click is not None:
+            self.after_click(self)
+        return point
+
+    def park(self) -> tuple[int, int]:
+        self.pos = (20, 1060)
+        return self.pos
+
+    def sleep(self, s: float) -> None:
+        self.t += s
+
+    def run(self, tracker: RoundTracker | None = None) -> Any:
+        if tracker is None:
+            tracker = RoundTracker()
+            for i in range(2):
+                tracker.feed(FAILED_P, i * 0.3)
+        return back_to_squad(
+            Target("1-7", "暴君"),
+            self,
+            tracker=tracker,
+            look=lambda: self.pages[0],
+            capture=lambda: self.capture,
+            stopped=lambda: self.stop,
+            on_event=lambda name, _d: self.events.append(name),
+            clock=lambda: self.t,
+            sleep=self.sleep,
+        )
+
+
+def test_trip_clicks_four_and_stops_on_squad() -> None:
+    s = _Trip()
+    r = s.run()
+    assert r.ok and r.code == "on_squad"
+    assert len(s.clicks) == 4  # 失败页、结算页、目标关、演习；不点开始行动
+
+
+def test_trip_stopped_before_start_no_click() -> None:
+    s = _Trip()
+    s.stop = True
+    r = s.run()
+    assert r.code == "stopped" and s.clicks == []
+
+
+def test_trip_capture_broken_no_click() -> None:
+    s = _Trip()
+    s.capture = "抓屏断了"
+    r = s.run()
+    assert r.code == "capture" and s.clicks == []
+
+
+def test_trip_not_failed_no_click() -> None:
+    s = _Trip()
+    s.pages = [SETTLE_P] * 5
+    tracker = RoundTracker()
+    for i in range(3):
+        tracker.feed(_hud("clean"), i * 0.3)
+    r = s.run(tracker)
+    assert s.clicks == [] and r.code == "success"
+
+
+def test_trip_stop_midway() -> None:
+    s = _Trip()
+
+    def stop_after_two(trip: _Trip) -> None:
+        if len(trip.clicks) == 2:
+            trip.stop = True
+
+    s.after_click = stop_after_two
+    r = s.run()
+    assert r.code == "stopped" and len(s.clicks) == 2
+
+
+def test_trip_mouse_moved_between_leave_and_enter() -> None:
+    s = _Trip()
+    real_sleep = s.sleep
+
+    def sleep(dt: float) -> None:
+        real_sleep(dt)
+        if len(s.clicks) == 2 and s.pages[0] is MAP_P:
+            s.pos = (300, 300)  # 到了地图、还没点目标关时用户动了鼠标
+
+    s.sleep = sleep  # type: ignore[method-assign]
+    r = s.run()
+    assert r.code == "user_mouse" and len(s.clicks) == 2
+
+
+def test_trip_lost_foreground_stops() -> None:
+    s = _Trip()
+
+    def lose(trip: _Trip) -> None:
+        if len(trip.clicks) == 3:
+            trip.blocked = "游戏不在前台"
+
+    s.after_click = lose
+    r = s.run()
+    assert not r.ok and len(s.clicks) == 3 and "游戏不在前台" in r.message
+
+
+def test_trip_orange_squad_refused() -> None:
+    s = _Trip()
+    s.pages[-1] = ORANGE
+    r = s.run()
+    assert not r.ok and len(s.clicks) == 4
+
+
+# ---- 5-6：worker 判出失败才回编队 ----
+
+
+def _trip_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    result: tuple[bool, str, str] = (True, "on_squad", "已到蓝色演习编队"),
+    reason: str = "out_of_battle",
+) -> tuple[NavLoop, list[str], list[Any]]:
+    from waa.engine.stage_nav import NavResult
+
+    nav = _nav(_FakeWatcher(outcome), target=Target("1-7", "暴君"))
+    trips: list[Any] = []
+
+    def fake(*_a: Any, **k: Any) -> Any:
+        trips.append(k.get("tracker"))
+        return NavResult(*result)
+
+    monkeypatch.setattr("waa.engine.runtime.back_to_squad", fake)
+    order = _run_worker(tmp_path, monkeypatch, _FakeWorkerScheduler(reason), nav)
+    return nav, order, trips
+
+
+def test_worker_failed_goes_back_to_squad(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO):
+        nav, order, trips = _trip_worker(tmp_path, monkeypatch, "failed")
+    assert order == ["finish", "judge"]  # 没有红字
+    assert trips == [nav.watcher.tracker]  # 接着用看血线程那份记录
+    assert nav.stopped and "已到编队" in (nav.stop_reason or "")
+    assert "已到蓝色演习编队" in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["success", "unreadable"])
+def test_worker_not_failed_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    _nav_, order, trips = _trip_worker(tmp_path, monkeypatch, outcome)
+    assert trips == [] and order == ["finish", "judge"]
+
+
+@pytest.mark.parametrize("reason", ["user_stop", "rollback", "bullet_exit_failed", None])
+def test_worker_abnormal_exit_no_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str | None
+) -> None:
+    _nav_, _order, trips = _trip_worker(tmp_path, monkeypatch, "failed", reason=reason)
+    assert trips == []
+
+
+def test_worker_trip_fail_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    nav, order, trips = _trip_worker(
+        tmp_path, monkeypatch, "failed", result=(False, "user_mouse", "鼠标动了，已停止")
+    )
+    assert len(trips) == 1
+    assert "鼠标动了" in order[-1]  # 网页红字
+    assert nav.stopped and "鼠标动了" in (nav.stop_reason or "")
