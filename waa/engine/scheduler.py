@@ -51,6 +51,15 @@ SELECT_RETRIES: int = 3
 ACTION_SETTLE_S: float = 0.08
 RETREAT_OCR_TIMEOUT_S: float = 0.4
 
+EXIT_REASON_TEXT: dict[str, str] = {
+    "finished": "轴执行完",
+    "user_stop": "用户停止",
+    "out_of_battle": "离开战斗",
+    "rollback": "帧号回退",
+    "bullet_exit_failed": "退出子弹时间失败",
+    "error": "异常",
+}
+
 
 def _is_token_unit(unit: str | None, card_detector: Any) -> bool:
     """Return True if ``unit`` is a summon/device token (``token_`` prefix or non-``char_`` id)."""
@@ -248,6 +257,7 @@ class AxisScheduler:
         step_enabled: bool = True,
         advance_blind_fn: Callable[[int], int] | None = None,
         frame_offset_fn: Callable[[], int] | None = None,
+        leave_battle_is_normal: bool = False,
     ) -> None:
         self.doc = doc
         self.state_store = state_store
@@ -269,6 +279,9 @@ class AxisScheduler:
         self.step_enabled = bool(step_enabled)
         self._advance_blind_fn = advance_blind_fn
         self._frame_offset_fn = frame_offset_fn
+        # 开着时：离开战斗算正常结束，不报红字，收尾不点暂停（菜单里会误点）
+        self.leave_battle_is_normal = bool(leave_battle_is_normal)
+        self.exit_reason: str | None = None
 
         self._doc_lock = threading.RLock()
         self._pending: list[AxisAction] = []
@@ -307,6 +320,12 @@ class AxisScheduler:
     def request_stop(self) -> None:
         self.stop_event.set()
         self.event_bus.publish("stop_requested")
+
+    def _stop_with_reason(self, reason: str) -> None:
+        """调度器自己要停：先记原因再置停止标志；已经被停过就不改原因。"""
+        if not self.stop_event.is_set():
+            self.exit_reason = reason
+        self.stop_event.set()
 
     def pause_manual(self) -> None:
         self.manual_pause_event.set()
@@ -427,15 +446,18 @@ class AxisScheduler:
             self._battle_seen = True
         elif self._battle_seen and snap.out_of_battle_s >= OUT_OF_BATTLE_STOP_S:
             msg = f"离开战斗超过 {OUT_OF_BATTLE_STOP_S:.1f}s，已自动停止"
-            logger.warning(msg)
-            self.state_store.set_error(msg)
+            if self.leave_battle_is_normal:
+                logger.info(msg)
+            else:
+                logger.warning(msg)
+                self.state_store.set_error(msg)
             self.event_bus.publish(
                 "auto_stop",
                 reason="out_of_battle",
                 out_of_battle_s=snap.out_of_battle_s,
                 message=msg,
             )
-            self.stop_event.set()
+            self._stop_with_reason("out_of_battle")
             raise StopRequested(msg)
 
         cur = int(snap.frame)
@@ -452,7 +474,7 @@ class AxisScheduler:
                 current_frame=cur,
                 message=msg,
             )
-            self.stop_event.set()
+            self._stop_with_reason("rollback")
             raise StopRequested(msg)
         if cur > self._max_frame_seen:
             self._max_frame_seen = cur
@@ -1023,7 +1045,7 @@ class AxisScheduler:
             actual = self.current_frame()
             if not self.primitives.settle_paused():
                 self.state_store.set_error("部署后退出子弹时间失败；已停止后续动作")
-                self.stop_event.set()
+                self._stop_with_reason("bullet_exit_failed")
                 return False, None
 
             seq = self._clock_snap().pkt_seq
@@ -1323,7 +1345,7 @@ class AxisScheduler:
             if not ok and not skipped:
                 if not self.primitives.settle_paused() and not self.stop_event.is_set():
                     self.state_store.set_error("动作失败后退出子弹时间失败；已停止后续动作")
-                    self.stop_event.set()
+                    self._stop_with_reason("bullet_exit_failed")
             return ok, actual, skipped
         except StopRequested:
             raise
@@ -1379,6 +1401,7 @@ class AxisScheduler:
         stay_alive_on_complete: bool = False,
     ) -> dict[str, ActionRuntimeResult]:
         """Execute axis actions sequentially by frame, respecting all safety invariants."""
+        self.exit_reason = None
         self.doc.ensure_unique_ids()
         initial_cur = int(start_frame) if start_frame is not None else self.current_frame()
         self._max_frame_seen = initial_cur
@@ -1535,17 +1558,29 @@ class AxisScheduler:
                     break
                 self.state_store.set_phase("运行中")
 
+            # 轴做完后的等待循环遇到停止标志会直接跳出来，不抛 StopRequested
+            if self.exit_reason is None:
+                self.exit_reason = "user_stop" if self.stop_event.is_set() else "finished"
         except StopRequested:
             stopped = True
+            if self.exit_reason is None:
+                self.exit_reason = "user_stop"
+        except Exception:
+            self.exit_reason = "error"
+            raise
         finally:
             self._running = False
+            logger.info("退出原因：%s", EXIT_REASON_TEXT.get(self.exit_reason or "", "异常"))
             if stopped:
                 self.manual_pause_event.clear()
                 self.state_store.set_manual_paused(False)
                 self.state_store.set_phase("已停止")
                 # Invariant #9: never steal foreground focus when stopped from background
-                if self.primitives.is_running() and (
-                    self.hwnd <= 0 or self._is_foreground(self.hwnd)
+                skip_pause = self.leave_battle_is_normal and self.exit_reason == "out_of_battle"
+                if (
+                    not skip_pause
+                    and self.primitives.is_running()
+                    and (self.hwnd <= 0 or self._is_foreground(self.hwnd))
                 ):
                     self.primitives.pause(assume_running=True)
                 self.event_bus.publish("run_stopped", frame=self.current_frame())

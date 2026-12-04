@@ -2169,3 +2169,249 @@ def test_rate_events_respect_frame_offset_and_live_recalibration() -> None:
         RateEvent(frame=281, rate_percent=None, action_id=None),
     ]
 
+
+# ---- 退出原因（exit_reason）----
+
+
+def _exit_reason_sched(
+    monkeypatch: pytest.MonkeyPatch, *, normal_leave: bool | None = None
+) -> tuple[AxisScheduler, BattleStateStore, EventBus, FakeClock, FakeTouch, FakeInputWin32, ActionPrimitives]:
+    monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda _s: None)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: None)
+    doc = AxisDocument(
+        settings=AxisSettings(end_pause=True),
+        actions=[AxisAction(id="sk", frame=300, kind="skill", unit="桃金娘", pos="D4")],
+    )
+    proj = FakeProjector({"D4": ((3, 3), (0.50, 0.50), (0.52, 0.50))})
+    wired = _make_wired_scheduler(doc, frame=300, projector=proj)
+    if normal_leave is not None:
+        wired[0].leave_battle_is_normal = normal_leave
+    return wired
+
+
+def _during_action(sched: AxisScheduler, trigger: Any) -> None:
+    """轴执行到动作时触发一件事，然后照常做安全检查。"""
+
+    def _attempt(_action: Any, _target: int) -> tuple[bool, int | None, bool]:
+        trigger()
+        sched._check_safety()
+        return True, 300, False
+
+    sched._attempt_action = _attempt  # type: ignore[method-assign]
+
+
+def _leave_battle_misread_running(clk: FakeClock, store: BattleStateStore) -> Any:
+    """离开战斗满 3 秒，同时暂停键被误认成「运行中」。"""
+    return lambda: clk.set_state(
+        in_battle=False, out_of_battle_s=3.2, running=True, store=store
+    )
+
+
+def test_exit_reason_is_none_before_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    sched, *_ = _exit_reason_sched(monkeypatch)
+    assert sched.exit_reason is None
+    assert sched.leave_battle_is_normal is False
+
+
+def test_leave_battle_switch_is_a_constructor_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    base, store, bus, clk, _t, _i, prim = _exit_reason_sched(monkeypatch)
+    sched = AxisScheduler(
+        base.doc, store, bus, clk, prim, base.verifier, leave_battle_is_normal=True
+    )
+    assert sched.leave_battle_is_normal is True
+
+
+def test_exit_reason_finished(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sched, *_ = _exit_reason_sched(monkeypatch)
+    _during_action(sched, lambda: None)
+    with caplog.at_level("INFO", logger="waa.engine.scheduler"):
+        sched.run(start_frame=300)
+    assert sched.exit_reason == "finished"
+    assert "退出原因：轴执行完" in caplog.text
+
+
+@pytest.mark.parametrize("normal_leave", [False, True])
+def test_exit_reason_user_stop_still_pauses(
+    monkeypatch: pytest.MonkeyPatch, normal_leave: bool
+) -> None:
+    sched, store, _bus, clk, touch, _inp, _prim = _exit_reason_sched(
+        monkeypatch, normal_leave=normal_leave
+    )
+
+    def _stop() -> None:
+        clk.set_state(running=True, store=store)
+        sched.request_stop()
+
+    _during_action(sched, _stop)
+    sched.run(start_frame=300)
+    assert sched.exit_reason == "user_stop"
+    assert len(touch.events) == 4
+
+
+def test_exit_reason_user_stop_from_primitive(monkeypatch: pytest.MonkeyPatch) -> None:
+    sched, *_rest, prim = _exit_reason_sched(monkeypatch)
+
+    def _stop() -> None:
+        sched.request_stop()
+        prim._raise_if_stop()
+
+    _during_action(sched, _stop)
+    sched.run(start_frame=300)
+    assert sched.exit_reason == "user_stop"
+
+
+def test_exit_reason_user_stop_while_waiting_after_axis(monkeypatch: pytest.MonkeyPatch) -> None:
+    sched, store, *_ = _exit_reason_sched(monkeypatch)
+    sched.doc.settings.end_pause = False
+    _during_action(sched, lambda: None)
+    # 等待循环睡觉时按停止：不抛异常，直接跳出循环
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: sched.request_stop())
+    sched.run(start_frame=300, stay_alive_on_complete=True)
+    assert sched.exit_reason == "user_stop"
+    assert store.snapshot().phase == "轴完成"
+
+
+def test_exit_reason_out_of_battle_while_waiting_after_axis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sched, store, _bus, clk, _touch, _inp, _prim = _exit_reason_sched(monkeypatch)
+    sched.doc.settings.end_pause = False
+    _during_action(sched, lambda: None)
+    leave = _leave_battle_misread_running(clk, store)
+    monkeypatch.setattr("waa.engine.scheduler.hybrid_sleep", lambda _s: leave())
+    sched.run(start_frame=300, stay_alive_on_complete=True)
+    assert sched.exit_reason == "out_of_battle"
+
+
+def test_out_of_battle_switch_off_keeps_old_behavior(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sched, store, bus, clk, touch, inp, _prim = _exit_reason_sched(monkeypatch)
+    _during_action(sched, _leave_battle_misread_running(clk, store))
+    with caplog.at_level("INFO", logger="waa.engine.scheduler"):
+        sched.run(start_frame=300)
+
+    msg = "离开战斗超过 3.0s，已自动停止"
+    assert store.snapshot().error == msg
+    assert store.snapshot().phase == "已停止"
+    assert [r.levelname for r in caplog.records if r.getMessage() == msg] == ["WARNING"]
+    kinds = [ev.kind for ev in bus.recent(50)]
+    assert kinds[-2:] == ["auto_stop", "run_stopped"]
+    assert [e[0] for e in touch.events] == ["tap"] * 4
+    assert inp.keys_down == []
+
+
+def test_out_of_battle_switch_on_no_error_no_touch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sched, store, bus, clk, touch, inp, _prim = _exit_reason_sched(monkeypatch, normal_leave=True)
+    _during_action(sched, _leave_battle_misread_running(clk, store))
+    with caplog.at_level("INFO", logger="waa.engine.scheduler"):
+        sched.run(start_frame=300)
+
+    assert sched.exit_reason == "out_of_battle"
+    assert "退出原因：离开战斗" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= 30]
+    assert not store.snapshot().error
+    assert store.snapshot().phase == "已停止"
+    assert [ev.kind for ev in bus.recent(50)][-2:] == ["auto_stop", "run_stopped"]
+    assert touch.events == []
+    assert inp.keys_down == []
+    assert inp.mouse_clicks == []
+
+
+@pytest.mark.parametrize("normal_leave", [False, True])
+def test_exit_reason_rollback_still_reports_and_pauses(
+    monkeypatch: pytest.MonkeyPatch, normal_leave: bool
+) -> None:
+    sched, store, _bus, clk, touch, _inp, _prim = _exit_reason_sched(
+        monkeypatch, normal_leave=normal_leave
+    )
+    _during_action(sched, lambda: clk.set_state(frame=100, running=True, store=store))
+    sched.run(start_frame=300)
+    assert sched.exit_reason == "rollback"
+    assert "回退" in (store.snapshot().error or "")
+    assert len(touch.events) == 4
+
+
+@pytest.mark.parametrize("stopped_by_user", [False, True])
+def test_exit_reason_bullet_exit_failed_after_action(
+    monkeypatch: pytest.MonkeyPatch, stopped_by_user: bool
+) -> None:
+    sched, store, *_rest, prim = _exit_reason_sched(monkeypatch)
+    sched._skill_at_frame = lambda *a, **kw: (False, None, False)  # type: ignore[method-assign]
+
+    def _settle() -> bool:
+        if stopped_by_user:
+            sched.request_stop()
+        return False
+
+    prim.settle_paused = _settle  # type: ignore[method-assign]
+    sched.run(start_frame=300)
+    if stopped_by_user:
+        assert sched.exit_reason == "user_stop"
+        assert not store.snapshot().error
+    else:
+        assert sched.exit_reason == "bullet_exit_failed"
+        assert store.snapshot().error == "动作失败后退出子弹时间失败；已停止后续动作"
+
+
+@pytest.mark.parametrize("stopped_by_user", [False, True])
+def test_exit_reason_bullet_exit_failed_after_deploy(
+    monkeypatch: pytest.MonkeyPatch, stopped_by_user: bool
+) -> None:
+    sched, store, _bus, clk, _touch, _inp, prim = _exit_reason_sched(monkeypatch)
+    sched.doc.actions[:] = [
+        AxisAction(id="dep", frame=300, kind="deploy", unit="芬", pos="D4", dir="right")
+    ]
+    clk.set_state(bullet=True, store=store)
+    prim.drag_card_to_tile = lambda *a, **kw: "ok"  # type: ignore[method-assign]
+    prim.drag_direction = lambda *a, **kw: "ok"  # type: ignore[method-assign]
+
+    def _settle() -> bool:
+        if stopped_by_user:
+            sched.request_stop()
+        return False
+
+    prim.settle_paused = _settle  # type: ignore[method-assign]
+
+    def _prepare(_action: Any, _target: int) -> bool:
+        prim.entry_card_is_target = True
+        prim.bullet_entry_card_screen = (1200, 648)
+        return True
+
+    sched._prepare_to_frame = _prepare  # type: ignore[method-assign]
+    sched.run(start_frame=300)
+    assert store.snapshot().error == "部署后退出子弹时间失败；已停止后续动作"
+    assert sched.exit_reason == ("user_stop" if stopped_by_user else "bullet_exit_failed")
+
+
+def test_exit_reason_error_is_still_raised(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sched, *_ = _exit_reason_sched(monkeypatch)
+
+    def _boom() -> None:
+        raise ValueError("boom")
+
+    _during_action(sched, _boom)
+    with caplog.at_level("INFO", logger="waa.engine.scheduler"):
+        with pytest.raises(ValueError, match="boom"):
+            sched.run(start_frame=300)
+    assert sched.exit_reason == "error"
+    assert "退出原因：异常" in caplog.text
+
+
+def test_exit_reason_reset_on_next_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    sched, store, _bus, clk, _touch, _inp, prim = _exit_reason_sched(monkeypatch)
+    _during_action(sched, _leave_battle_misread_running(clk, store))
+    sched.run(start_frame=300)
+    assert sched.exit_reason == "out_of_battle"
+
+    prim.stop_event.clear()
+    clk.set_state(in_battle=True, out_of_battle_s=0.0, running=False, store=store)
+    _during_action(sched, lambda: None)
+    sched.run(start_frame=300)
+    assert sched.exit_reason == "finished"
