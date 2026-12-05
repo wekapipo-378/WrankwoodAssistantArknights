@@ -15,6 +15,8 @@
     probe.py run 轴.json [秒]         网页接口加载轴、开跑，跑的时候保持游戏在前台，停下后打印结果
     probe.py stop                     网页接口停止运行（不碰游戏）
     probe.py back [关卡代号]          战斗 / 确认框 / 失败页 / 结算 / 地图 / 详情一步步点回蓝色演习编队
+    probe.py test 轴.json [--restart] 实机测一把（以后只用这条）：停跑 →（重启 WAA）→ 回 1-7 编队 → 开跑 →
+                                      跑完停下，打印每个动作结果 + 每一步耗时 + 晚帧和警告，20 行以内
 
 停在某一帧看画面：轴里只放一个 kind=pause 的动作、settings.end_pause=true，
 先把 out/nav_dev.json 的 auto_restart 改成 false（看完改回）。同一局接着跑：stop 再 run，帧号接着走。
@@ -105,6 +107,75 @@ def result_lines(state: dict[str, Any]) -> list[str]:
     deployed = [u.get("unit") for u in state.get("deployed") or []]
     lines.append(f"  场上：{'、'.join(map(str, deployed)) or '无'}")
     return lines
+
+
+KIND_CN = {"deploy": "部署", "skill": "技能", "retreat": "撤退", "noop": "空操作", "pause": "暂停"}
+_SKIP_PHASES = ("等待目标帧", "步进中")
+
+
+def axis_labels(axis: dict[str, Any]) -> dict[str, str]:
+    """轴里每个动作的短名字：干员 + 格子。"""
+    return {
+        str(a.get("id")): " ".join(str(v) for v in (a.get("unit"), a.get("pos")) if v)
+        for a in axis.get("actions") or []
+    }
+
+
+def step_lines(events: list[dict[str, Any]], labels: dict[str, str]) -> list[str]:
+    """每个动作一行：结果 + 每一步耗时（相邻 phase 事件的时间差，跳过等目标帧和步进）。"""
+    lines: list[str] = []
+    cur: dict[str, Any] | None = None
+    open_phase: tuple[str, float] | None = None
+
+    def close(ts: float) -> None:
+        nonlocal open_phase
+        if cur is not None and open_phase is not None:
+            name, start = open_phase
+            if not name.startswith(_SKIP_PHASES):
+                name = name.split("：", 1)[-1]
+                cur["steps"][name] = cur["steps"].get(name, 0.0) + ts - start
+        open_phase = None
+
+    for ev in events:
+        kind, ts, data = ev.get("kind"), float(ev.get("ts") or 0.0), ev.get("data") or {}
+        if kind == "action_start":
+            close(ts)
+            aid = str(data.get("action_id"))
+            if cur is not None and cur["aid"] == aid:  # 没成的技能下一帧再试，同一个动作接着算
+                cur["tries"] += 1
+                continue
+            if cur is not None:
+                lines.append(f"{cur['head']} 没做完")
+            head = " ".join(x for x in (aid, KIND_CN.get(str(data.get("action_kind")), str(data.get("action_kind"))), labels.get(aid, "")) if x)
+            cur = {"head": head, "aid": aid, "tries": 1, "steps": {}}
+        elif kind == "phase":
+            close(ts)
+            open_phase = (str(data.get("phase") or ""), ts)
+        elif kind == "action_retry" and cur is not None:
+            cur["why"] = str(data.get("message") or data.get("reason") or "")
+        elif kind == "action_done" and cur is not None:
+            close(ts)
+            steps = {k: v for k, v in cur["steps"].items() if v >= 0.01}
+            frame = data.get("actual_frame")
+            status = str(data.get("status"))
+            tries = f" 试{cur['tries']}次" if cur["tries"] > 1 else ""
+            line = f"{cur['head']} {status} 帧{frame if frame is not None else '-'}{tries} 共{sum(steps.values()):.2f}s"
+            if status != "ok":
+                line += f"（{cur.get('why') or data.get('note') or ''}）"
+            if steps:
+                line += " | " + " ".join(f"{k}{v:.2f}" for k, v in steps.items())
+            lines.append(line)
+            cur = None
+    if cur is not None:
+        lines.append(f"{cur['head']} 没做完")
+    return lines
+
+
+def fit_lines(lines: list[str], limit: int) -> list[str]:
+    """最多打印 limit 行，多的截掉并说明。"""
+    if len(lines) <= limit:
+        return lines
+    return lines[: limit - 1] + [f"……还有 {len(lines) - limit + 1} 行没打印"]
 
 
 # ---- 游戏窗口和点击 ----
@@ -267,18 +338,27 @@ def _api(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str
 
 
 def run(axis: str, max_s: float) -> int:
+    state = _run_state(axis, max_s)
+    if state is None:
+        return 1
+    print("\n".join(result_lines(state)))
+    return 0
+
+
+def _run_state(axis: str, max_s: float) -> dict[str, Any] | None:
+    """加载轴、开跑、保持游戏在前台，等停下返回网页状态；没开跑返回 None。"""
     loaded = _api("POST", "/api/axes/load", {"path": str(Path(axis).resolve())})
     if "error" in loaded or "detail" in loaded:
         print(f"加载失败：{loaded}")
-        return 1
+        return None
     hwnd = _window()
     if not _focus(hwnd):
         print("没开跑：游戏切不到前台")
-        return 1
+        return None
     started = _api("POST", "/api/run/start", {})
     if not started.get("ok"):
         print(f"没开跑：{started}")
-        return 1
+        return None
     from waa.platform import is_foreground
 
     deadline = time.time() + max_s
@@ -293,8 +373,7 @@ def run(axis: str, max_s: float) -> int:
         time.sleep(0.5)
     else:
         print(f"{max_s:.0f} 秒还没跑完（没停）")
-    print("\n".join(result_lines(state)))
-    return 0
+    return state
 
 
 def stop() -> int:
@@ -343,6 +422,87 @@ def back(code: str, *, max_clicks: int = 8, timeout_s: float = 40.0) -> int:
         service.close()
 
 
+def _alive() -> bool:
+    try:
+        with urllib.request.urlopen(API + "/api/state", timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def _restart_waa(timeout_s: float = 90.0) -> bool:
+    """计划任务停 WAA 再开（管理员），等 8765 先断开再起来。直接调 schtasks，不经 Git Bash。"""
+    subprocess.run(["schtasks", "/run", "/tn", r"\WAA\WAA_Stop"], capture_output=True, check=False)
+    deadline = time.time() + 20
+    while _alive() and time.time() < deadline:
+        time.sleep(0.5)
+    subprocess.run(["schtasks", "/run", "/tn", r"\WAA\WAA_Start"], capture_output=True, check=False)
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if _alive():
+            time.sleep(2.0)  # 网页起来后再等一下抓屏和识别准备好
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def _summary_lines(run_dir: Path, since: float) -> list[str]:
+    """run_summary 的这一把那行 + 日志里（since 之后）最多的 3 条警告。"""
+    from tools import run_summary as rs
+
+    events = rs._read_events(run_dir / "events.jsonl")
+    r = rs.summarize_round(run_dir.name, events, rs._read_pauses(run_dir / "pause_log.csv"))
+    late = f"晚 {len(r.late)} 次（最多 {max(r.late)} 帧）" if r.late else "没有晚帧"
+    lines = [f"{r.name}：成功 {len(r.ok)} 失败 {len(r.failed)}；暂停 {r.pauses} 次正好 {r.exact}，{late}；结束 {r.end}"]
+    logs = sorted(rs.LOG_DIR.glob("run_*.log"))
+    if logs:
+        hms = datetime.fromtimestamp(since).strftime("%H:%M:%S")
+        text = logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()
+        log = rs.summarize_log(ln for ln in text if ln[:8] >= hms)
+        lines += [f"  {lv} ×{n}：{t[:80]}" for (lv, t), n in log.problems.most_common(3)]
+    return lines
+
+
+def real_test(axis: str, *, restart: bool, max_s: float = 150.0) -> int:
+    """实机测一把：停跑 →（重启 WAA）→ 回编队 → 开跑 → 每个动作结果 + 每一步耗时，20 行以内。"""
+    import contextlib
+    import io
+
+    out: list[str] = []
+    if restart:
+        if not _restart_waa():
+            print("WAA 重启后 90 秒网页没起来")
+            return 1
+        out.append("已重启 WAA")
+    elif _alive():
+        _api("POST", "/api/run/stop")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = back("1-7")
+    if code != 0:
+        print(f"回编队失败：{buf.getvalue().strip().splitlines()[-1:]}")
+        return 1
+    started = time.time()
+    with contextlib.redirect_stdout(buf):
+        state = _run_state(axis, max_s)
+    if state is None:
+        print(buf.getvalue().strip().splitlines()[-1:])
+        return 1
+    _api("POST", "/api/run/stop")  # 不让自动重进接着开下一把，游戏留在战斗里，下次 back 会退出
+    out.append(f"阶段 {state.get('phase')} 帧 {(state.get('clock') or {}).get('frame')} 错误 {state.get('error') or '无'}")
+    runs = [d for d in sorted((ROOT / "out" / "runs").iterdir()) if d.is_dir() and d.stat().st_mtime >= started - 5]
+    if not runs:
+        out.append("out/runs 里没有这一把的记录")
+    else:
+        labels = axis_labels(json.loads(Path(axis).read_text(encoding="utf-8")))
+        from tools import run_summary as rs
+
+        out += step_lines(rs._read_events(runs[-1] / "events.jsonl"), labels)
+        out += _summary_lines(runs[-1], started)
+    print("\n".join(fit_lines(out, 20)))
+    return 0
+
+
 # ---- 入口 ----
 
 
@@ -363,7 +523,11 @@ def main(argv: list[str] | None = None) -> int:
         "run": lambda: run(rest[0], float(rest[1]) if len(rest) > 1 else 120.0),
         "stop": stop,
         "back": lambda: back(rest[0] if rest else "1-7"),
+        "test": lambda: real_test(next(a for a in rest if not a.startswith("--")), restart="--restart" in rest),
     }
+    if cmd == "test" and not any(not a.startswith("--") for a in rest):
+        print(__doc__)
+        return 2
     if cmd not in commands or (cmd in ("click",) and (len(rest) < 2 or len(rest) % 2)):
         print(__doc__)
         return 2

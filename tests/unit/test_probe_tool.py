@@ -60,3 +60,69 @@ def test_main_usage_on_bad_args() -> None:
     assert probe.main([]) == 2
     assert probe.main(["click", "1"]) == 2
     assert probe.main(["nope"]) == 2
+
+
+def _ev(kind: str, ts: float, **data: object) -> dict:
+    return {"kind": kind, "ts": ts, "data": data}
+
+
+def test_step_lines_splits_by_action_and_skips_waiting() -> None:
+    events = [
+        _ev("phase", 0.0, phase="运行中"),
+        _ev("action_start", 1.0, action_id="act_0001", action_kind="deploy", target_frame=30),
+        _ev("phase", 1.0, phase="等待目标帧 30"),
+        _ev("phase", 2.0, phase="进入子弹时间"),
+        _ev("phase", 2.25, phase="步进中 29→30"),
+        _ev("clock_warn", 2.4, warn="x"),
+        _ev("phase", 2.5, phase="部署：找卡"),
+        _ev("phase", 2.75, phase="部署：拖动中"),
+        _ev("phase", 3.0, phase="部署：找卡"),
+        _ev("phase", 3.1, phase="部署：落点判定"),
+        _ev("action_done", 3.5, action_id="act_0001", status="ok", actual_frame=30, note="成功"),
+        _ev("action_start", 4.0, action_id="act_0002", action_kind="skill", target_frame=40),
+        _ev("phase", 4.0, phase="等待目标帧 40"),
+        _ev("action_done", 4.5, action_id="act_0002", status="failed", actual_frame=None, note="执行失败"),
+    ]
+    lines = probe.step_lines(events, {"act_0001": "芬 D2"})
+    assert len(lines) == 2
+    assert lines[0].startswith("act_0001 部署 芬 D2 ok 帧30 共1.25s |")
+    assert "进入子弹时间0.25" in lines[0]
+    assert "找卡0.35" in lines[0]  # 两段找卡合起来
+    assert "拖动中0.25" in lines[0] and "落点判定0.40" in lines[0]
+    assert "等待" not in lines[0] and "步进" not in lines[0]
+    assert lines[1].startswith("act_0002 技能 failed 帧- 共0.00s")
+    assert "执行失败" in lines[1]
+
+
+def test_step_lines_ignores_unfinished_action() -> None:
+    events = [_ev("action_start", 1.0, action_id="act_0001", action_kind="deploy"), _ev("phase", 2.0, phase="部署：找卡")]
+    assert probe.step_lines(events, {}) == ["act_0001 部署 没做完"]
+
+
+def test_axis_labels() -> None:
+    axis = {
+        "actions": [
+            {"id": "a", "kind": "deploy", "unit": "芬", "pos": "D2"},
+            {"id": "b", "kind": "skill", "unit": None, "pos": "D4"},
+            {"id": "c", "kind": "noop"},
+        ]
+    }
+    assert probe.axis_labels(axis) == {"a": "芬 D2", "b": "D4", "c": ""}
+
+
+def test_fit_lines_caps_output() -> None:
+    lines = [str(i) for i in range(30)]
+    out = probe.fit_lines(lines, 20)
+    assert len(out) == 20 and out[-1].startswith("……")
+    assert probe.fit_lines(["a"], 20) == ["a"]
+
+
+def test_step_lines_merges_repeated_start_of_same_action() -> None:
+    events = [
+        _ev("action_start", 1.0, action_id="a", action_kind="skill", target_frame=598),
+        _ev("phase", 1.0, phase="选中干员"),
+        _ev("action_start", 2.0, action_id="a", action_kind="skill", target_frame=599),
+        _ev("phase", 2.0, phase="选中干员"),
+        _ev("action_done", 2.5, action_id="a", status="ok", actual_frame=599, note="成功"),
+    ]
+    assert probe.step_lines(events, {}) == ["a 技能 ok 帧599 试2次 共1.50s | 选中干员1.50"]
