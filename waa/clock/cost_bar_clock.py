@@ -47,6 +47,16 @@ FILL_WIDTHS: tuple[int, ...] = (
 )
 
 FULL_MIN = 178
+FULL_BRIGHT = 230.0
+# 选方向时底部 UI 调暗约 0.6 倍：满条门槛按费用图标白度等比降（图标平常 255 → 门槛 230 不变）。
+# 图标读不到或太暗（画面切走 / 被挡）就照旧用 230，门槛只会比原来低、不会比原来高。
+ICON_WHITE_MIN = 120
+
+
+def _full_bright(white: float | None) -> float:
+    if white is None or white < ICON_WHITE_MIN:
+        return FULL_BRIGHT
+    return FULL_BRIGHT * min(255.0, float(white)) / 255.0
 CAP_DARK = 5.0
 ADAPTIVE_MIN_GAP = 12.0
 ADAPTIVE_MIN_ROWS = 4
@@ -143,6 +153,7 @@ def _otsu_threshold(values: np.ndarray) -> int:
 
 def _adaptive_levels_strip(
     body: np.ndarray,
+    white: float | None = None,
 ) -> tuple[float | None, float, float, float, bool]:
     """Dual-level adaptive threshold returning (threshold, track, low, high, is_full)."""
     sub = body[:, STRIP_BAR_X0:STRIP_BAR_X1]
@@ -151,7 +162,7 @@ def _adaptive_levels_strip(
     cm = sub.mean(axis=0).astype(np.float32)
     track = float(np.median(cm[-6:]))
 
-    full_width = _run_from_slot_start(body, 230.0, min_rows=ADAPTIVE_MIN_ROWS)
+    full_width = _run_from_slot_start(body, _full_bright(white), min_rows=ADAPTIVE_MIN_ROWS)
     if full_width >= FULL_MIN:
         med = float(np.median(cm))
         return None, track, med, med, True
@@ -174,9 +185,9 @@ def _adaptive_levels_strip(
     return threshold, track, lo, hi, False
 
 
-def _adaptive_width_strip(body: np.ndarray) -> int:
+def _adaptive_width_strip(body: np.ndarray, white: float | None = None) -> int:
     """Measure cost bar fill width using dual-level adaptive thresholding."""
-    threshold, _track, _lo, _hi, full = _adaptive_levels_strip(body)
+    threshold, _track, _lo, _hi, full = _adaptive_levels_strip(body, white)
     if full:
         return STRIP_BAR_X1 - STRIP_BAR_X0
     if threshold is None:
@@ -184,7 +195,9 @@ def _adaptive_width_strip(body: np.ndarray) -> int:
     return _run_from_slot_start(body, threshold, min_rows=ADAPTIVE_MIN_ROWS)
 
 
-def measure_bar_strip(bar_strip: np.ndarray | None) -> tuple[int, bool, float]:
+def measure_bar_strip(
+    bar_strip: np.ndarray | None, white: float | None = None
+) -> tuple[int, bool, float]:
     """Measure `(width, cap_bright, cap_diff)` from a 10x195 `bar_strip` ROI."""
     body = _extract_strip_body(bar_strip)
     if body.size == 0:
@@ -192,13 +205,13 @@ def measure_bar_strip(bar_strip: np.ndarray | None) -> tuple[int, bool, float]:
     ref = float(body[:, STRIP_REF_X0:STRIP_REF_X1].mean())
     cap = float(body[:, STRIP_CAP_X0:STRIP_CAP_X1].mean())
     cap_diff = cap - ref
-    width = _adaptive_width_strip(body)
+    width = _adaptive_width_strip(body, white)
     return width, cap_diff >= CAP_DARK, cap_diff
 
 
-def classify_bar_strip(bar_strip: np.ndarray | None) -> BarMeasurement:
-    """Classify a 10x195 `bar_strip` ROI into 100%-rate phase/kind."""
-    width, cap_bright, cap_diff = measure_bar_strip(bar_strip)
+def classify_bar_strip(bar_strip: np.ndarray | None, white: float | None = None) -> BarMeasurement:
+    """Classify a 10x195 `bar_strip` ROI into 100%-rate phase/kind（white = 费用图标白度）."""
+    width, cap_bright, cap_diff = measure_bar_strip(bar_strip, white)
     if width >= FULL_MIN:
         return BarMeasurement(cap_diff, BAR_W, cap_bright, 30, "full")
     if width >= 4:
@@ -217,12 +230,12 @@ def bar_strip_has_detail(bar_strip: np.ndarray | None) -> bool:
     return float(body.max()) - float(body.min()) >= 5.0
 
 
-def looks_like_cost_bar_strip(bar_strip: np.ndarray | None) -> bool:
+def looks_like_cost_bar_strip(bar_strip: np.ndarray | None, white: float | None = None) -> bool:
     """Heuristic check for whether `bar_strip` resembles an in-battle cost bar."""
     body = _extract_strip_body(bar_strip)
     if body.shape[0] < 6 or body.shape[1] < STRIP_BAR_X1:
         return False
-    width, _cap_bright, _cap_diff = measure_bar_strip(bar_strip)
+    width, _cap_bright, _cap_diff = measure_bar_strip(bar_strip, white)
     if width >= FULL_MIN or width >= 174:
         return True
     track = _track_level_strip(body)
@@ -1043,8 +1056,9 @@ class CostBarClock:
     # ---- Tick ingestion ----
     def on_tick(self, tick: RoiTick, hud: HudSnapshot) -> ClockSnapshot:
         ts = tick.timespan_s if tick.timespan_s > 0.0 else tick.mono_s
-        width, cap_bright, _cap_diff = measure_bar_strip(tick.bar_strip)
-        bar_visible = looks_like_cost_bar_strip(tick.bar_strip)
+        icon_white = getattr(tick, "cost_icon_white", None)
+        width, cap_bright, _cap_diff = measure_bar_strip(tick.bar_strip, icon_white)
+        bar_visible = looks_like_cost_bar_strip(tick.bar_strip, icon_white)
         has_detail = bar_strip_has_detail(tick.bar_strip)
         neg_raw = (
             read_sign_roi(tick.sign_roi)

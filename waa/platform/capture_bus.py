@@ -41,6 +41,7 @@ SPEED_ROI_REF: tuple[int, int, int, int] = (1600, 20, 1700, 125)
 SPEED_WHITE_ROI_REF: tuple[int, int, int, int] = (1622, 77, 1691, 94)
 BAR_STRIP_ROI_REF: tuple[int, int, int, int] = (1725, 809, 1920, 819)
 SIGN_ROI_REF: tuple[int, int, int, int] = (1790, 768, 1875, 779)
+COST_ICON_ROI_REF: tuple[int, int, int, int] = (1745, 750, 1795, 800)  # 费用图标「C」菱形
 
 # Target (width, height) in OpenCV convention; numpy shapes are (height, width)
 PAUSE_ROI_SIZE: tuple[int, int] = (
@@ -135,6 +136,13 @@ def _extract_gray_roi(
     return out
 
 
+def cost_icon_white(gray: np.ndarray | None) -> int | None:
+    """费用图标区的白度：90 分位灰度（菱形白色约占三成）。平常 255，选方向调暗时约 155。"""
+    if gray is None or getattr(gray, "size", 0) == 0:
+        return None
+    return int(np.percentile(gray, 90))
+
+
 def extract_roi_tick(
     bgr: np.ndarray,
     seq: int,
@@ -154,6 +162,7 @@ def extract_roi_tick(
     white_box = geom.ui_top_box_ref_to_content(*SPEED_WHITE_ROI_REF)
     bar_box = geom.ui_bottom_box_ref_to_content(*BAR_STRIP_ROI_REF)
     sign_box = geom.ui_bottom_box_ref_to_content(*SIGN_ROI_REF)
+    icon_box = geom.ui_bottom_box_ref_to_content(*COST_ICON_ROI_REF)
 
     pause_roi = _extract_gray_roi(bgr, pause_box, PAUSE_ROI_SIZE)
     speed_roi = _extract_gray_roi(bgr, speed_box, SPEED_ROI_SIZE)
@@ -162,7 +171,12 @@ def extract_roi_tick(
 
     speed_white = False
     speed_peak: int | None = None
+    icon_white: int | None = None
     if bgr.size > 0 and bgr.shape[0] > 0 and bgr.shape[1] > 0:
+        ix0, iy0, ix1, iy1 = _clamp_box(icon_box, int(bgr.shape[1]), int(bgr.shape[0]))
+        ipatch = bgr[iy0:iy1, ix0:ix1]
+        if ipatch.size > 0:
+            icon_white = cost_icon_white(_to_gray(ipatch))
         wx0, wy0, wx1, wy1 = _clamp_box(white_box, int(bgr.shape[1]), int(bgr.shape[0]))
         wpatch = bgr[wy0:wy1, wx0:wx1]
         if wpatch.size > 0:
@@ -181,6 +195,7 @@ def extract_roi_tick(
         sign_roi=sign_roi,
         speed_white=speed_white,
         speed_peak=speed_peak,
+        cost_icon_white=icon_white,
     )
 
 

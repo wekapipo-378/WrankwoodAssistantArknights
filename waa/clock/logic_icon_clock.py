@@ -380,8 +380,9 @@ class LogicIconClock:
         bar_visible = False
         has_detail = False
         if has_strip:
-            width, cap_bright, _cap_diff = measure_bar_strip(tick.bar_strip)
-            bar_visible = looks_like_cost_bar_strip(tick.bar_strip)
+            icon_white = getattr(tick, "cost_icon_white", None)
+            width, cap_bright, _cap_diff = measure_bar_strip(tick.bar_strip, icon_white)
+            bar_visible = looks_like_cost_bar_strip(tick.bar_strip, icon_white)
             has_detail = bar_strip_has_detail(tick.bar_strip)
 
         state = _icon_state_from_hud(hud)
