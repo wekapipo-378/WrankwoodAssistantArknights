@@ -1272,7 +1272,7 @@ def test_select_battlefield_view_always_tries_direct_first_and_primitives_defaul
     assert seen_modes[0] == "direct"
     assert "hold" in seen_modes
 
-    # Verify tap_space default hold_s=0.008 and send_action_key default retries=4
+    # Verify tap_space default hold_s=0.008
     sleep_args: list[float] = []
     monkeypatch.setattr("waa.engine.primitives.hybrid_sleep", lambda s: sleep_args.append(float(s)))
     prim.tap_space()
@@ -1288,12 +1288,12 @@ def test_select_battlefield_view_always_tries_direct_first_and_primitives_defaul
     assert sleep_args == [pytest.approx(0.05)]
     assert prim.paused is True
 
-    # send_action_key default retries=4 when bullet stays True
+    # 按键没生效只按 1 次就判失败（实机 71 次 E：第 2~4 下从没救回来过；多按还可能关掉已开的技能）
     clk.set_state(bullet=True, running=False, store=store)
-    inp_retry = FakeInputWin32()  # Does not clear bullet
-    prim.input_win32 = inp_retry
+    inp_once = FakeInputWin32()  # Does not clear bullet
+    prim.input_win32 = inp_once
     assert prim.send_action_key(SKILL_KEY, label="E") is False
-    assert inp_retry.keys_down.count(SKILL_KEY) == 4
+    assert inp_once.keys_down.count(SKILL_KEY) == 1
 
 
 def test_deploy_strict_frame_guard_aborts_before_drag_if_frame_passed(

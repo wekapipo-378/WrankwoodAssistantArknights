@@ -81,7 +81,7 @@ BULLET_CONFIRM: float = 0.3
 EXIT_CONFIRM: float = 0.02
 EXIT_CONFIRM_GRACE: float = 0.04
 EXIT_FRESH_MIN: float = 0.03
-KEY_CONFIRM: float = 0.15
+KEY_CONFIRM: float = 0.3  # 按 E/Q 后等退出子弹时间；生效的实机都 ≤0.1 秒
 SETTLE_TIMEOUT: float = 0.5
 CLICK_DELAY: float = 0.05
 W_SETTLE: float = 0.2
@@ -1073,36 +1073,27 @@ class ActionPrimitives:
         vk: int,
         *,
         verify_bullet_exit: bool = True,
-        retries: int = 4,
         label: str = "",
     ) -> bool:
-        """Send E (skill) or Q (retreat) and verify bullet-time exit with retries."""
-        if not verify_bullet_exit:
-            self._press_vk(vk, hold_s=0.05)
-            return True
+        """按 E（技能）或 Q（撤退）一次，KEY_CONFIRM 内没退出子弹时间就算没生效。
 
-        attempts = max(1, int(retries))
-        for attempt in range(attempts):
-            self._press_vk(vk, hold_s=0.05)
-            if self._wait_bullet(False, KEY_CONFIRM):
-                return True
-            if attempt + 1 < attempts:
-                logger.debug(
-                    "Action key %s (vk=0x%x) still in bullet time; retry %d/%d",
-                    label or vk,
-                    vk,
-                    attempt + 1,
-                    attempts - 1,
-                )
+        只按一次：实机 71 次 E、21 次 Q，生效的都是第 1 下（≤0.1 秒），第 2~4 下从没救回来过；
+        技能其实开了却没看出来时，再按 E 还可能把开关型技能关掉。
+        """
+        self._press_vk(vk, hold_s=0.05)
+        if not verify_bullet_exit:
+            return True
+        if self._wait_bullet(False, KEY_CONFIRM):
+            return True
 
         self._click_exit_bullet_point()
         hybrid_sleep(0.2)
         exited = self._wait_bullet(False, 0.6)
         logger.warning(
-            "按了%s %d 次都没退出子弹时间：没生效（技能常见原因是还没转好），这一步算失败；"
+            "按了%s %.1f 秒没退出子弹时间：没生效（技能常见原因是还没转好），这一步算失败；"
             "已点空白退出子弹时间=%s",
             label or f"0x{vk:x}",
-            attempts,
+            KEY_CONFIRM,
             exited,
         )
         return False
