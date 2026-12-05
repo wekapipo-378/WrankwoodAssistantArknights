@@ -192,15 +192,21 @@ def _glyph(
     return roi[y0:y1, x0:x1].copy(), x0, y0
 
 
-def _speed_components(roi: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+def _speed_mask(roi: np.ndarray) -> np.ndarray | None:
     if roi.size == 0:
-        return []
+        return None
     med = float(np.median(roi))
     mx = float(roi.max())
     if mx - med < 20.0:
-        return []
+        return None
     thr = med + SPEED_REL_THR * (mx - med)
-    mask = (roi > thr).astype(np.uint8)
+    return (roi > thr).astype(np.uint8)
+
+
+def _speed_components(roi: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+    mask = _speed_mask(roi)
+    if mask is None:
+        return []
     n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
     out: list[tuple[int, int, int, int, int]] = []
     for i in range(1, n):
@@ -245,9 +251,26 @@ def read_speed_roi_geom(roi: np.ndarray) -> tuple[float, bool, bool]:
         and 18 <= c[2] <= 40
         and 18 <= c[3] <= 32
     ]
-    if wide or len(mid) >= 3:
+    if wide or len(mid) >= 3 or _wide_with_blob_below(roi, comps):
         return 1.0, True, True
     return 1.0, False, False
+
+
+def _wide_with_blob_below(roi: np.ndarray, comps: list[tuple[int, int, int, int, int]]) -> bool:
+    """「>>>」下面贴着别的亮东西（比如站在按钮后面的敌人）连成一块、整块太高时：
+    只量左边 60%（前两个箭头）的高度，还是箭头的高度就算子弹时间。"""
+    cands = [c for c in comps if 10 <= c[0] <= 45 and 35 <= c[1] <= 62 and 45 <= c[2] <= 85 and 32 < c[3] <= 50]
+    if not cands:
+        return False
+    mask = _speed_mask(roi)
+    if mask is None:
+        return False
+    for x, y, w, h, _area in cands:
+        left = mask[y : y + h, x : x + int(w * 0.6)]
+        rows = np.flatnonzero(left.any(axis=1))
+        if rows.size and 20 <= int(rows[-1] - rows[0] + 1) <= 32:
+            return True
+    return False
 
 
 def _boost_contrast(roi: np.ndarray, min_span: float) -> np.ndarray | None:
