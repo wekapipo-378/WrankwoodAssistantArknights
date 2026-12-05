@@ -391,94 +391,60 @@ def test_drag_direction_normal_chinese_dir_completes_ok() -> None:
 # =====================================================================
 
 
-def test_wait_target_card_consumed_dual_verification() -> None:
-    dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+class _BarDetector(MockCardDetector):
+    """待部署区：按顺序给出每次看到的状态（"gone" / "lit" / "cooling" / "hidden"）。"""
 
-    # Case 1: Target absent 5 times, but card count did NOT decrease (6 >= 6) -> False!
-    det_same_count = MockCardDetector(
-        locate_fn=lambda *_args: (_ for _ in ()).throw(RuntimeError("not found")),
-        cards_fn=lambda _f: [{} for _ in range(6)],
-    )
-    verifier1 = ActionVerifier(card_detector=det_same_count)
-    ok1 = verifier1.wait_target_card_consumed(
-        lambda: dummy_frame,
-        unit="芬",
-        cards_before=6,
-        misses=3,
-        timeout_s=0.12,
-        poll_interval_s=0.01,
-    )
-    assert ok1 is False
+    def __init__(self, states: list[str]) -> None:
+        super().__init__()
+        self.states, self.looks = states, 0
 
-    # Case 2: Card bar occluded (operator_cards == []) -> target_card_present is None -> False!
-    det_occluded = MockCardDetector(
-        locate_fn=lambda *_args: (_ for _ in ()).throw(RuntimeError("not found")),
-        cards_fn=lambda _f: [],
-    )
-    verifier2 = ActionVerifier(card_detector=det_occluded)
-    assert verifier2.target_card_present(dummy_frame, "芬") is None
-    assert (
-        verifier2.wait_target_card_consumed(
-            lambda: dummy_frame,
-            unit="芬",
-            cards_before=6,
-            misses=3,
-            timeout_s=0.08,
-            poll_interval_s=0.01,
-        )
-        is False
-    )
+    def _state(self) -> str:
+        return self.states[min(self.looks, len(self.states) - 1)]
 
-    # Case 3: 2 misses -> 1 present (resets streak) -> 3 consecutive misses with count 5 < 6 -> True!
-    states = [
-        (False, 5),
-        (False, 5),
-        (True, 6),
-        (False, 5),
-        (False, 5),
-        (False, 5),
-    ]
-    idx = {"i": 0}
-
-    def seq_locate(_frame: np.ndarray, _unit: str, _scope: Any) -> tuple[float, float, float]:
-        present, _cnt = states[min(idx["i"], len(states) - 1)]
-        if present:
+    def locate_operator(self, frame_bgr: np.ndarray, unit: str, *, scope_units: Any = None) -> tuple[float, float, float]:
+        st = self._state()
+        self.looks += 1
+        if st in ("lit", "cooling"):
             return (0.5, 0.9, 0.95)
         raise RuntimeError("absent")
 
-    def seq_cards(_frame: np.ndarray) -> list[dict[str, Any]]:
-        _present, cnt = states[min(idx["i"], len(states) - 1)]
-        return [{} for _ in range(cnt)]
+    def locate_operator_detail(self, frame_bgr: np.ndarray, unit: str, *, scope_units: Any = None) -> dict[str, Any] | None:
+        st = self.states[min(self.looks - 1, len(self.states) - 1)]
+        if st not in ("lit", "cooling"):
+            return None
+        return {"ratio": (0.5, 0.9), "available": True, "cooling": st == "cooling", "score": 0.95, "card": {}}
 
-    def next_frame() -> np.ndarray:
-        frame = dummy_frame
-        return frame
+    def operator_cards(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:
+        return [] if self.states[min(self.looks - 1, len(self.states) - 1)] == "hidden" else [{}] * 6
 
-    class SteppingDetector(MockCardDetector):
-        def locate_operator(self, frame_bgr: np.ndarray, unit: str, *, scope_units: Any = None) -> tuple[float, float, float]:
-            cur = idx["i"]
-            idx["i"] += 1
-            present, _cnt = states[min(cur, len(states) - 1)]
-            if present:
-                return (0.5, 0.9, 0.95)
-            raise RuntimeError("absent")
 
-        def operator_cards(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:
-            cur = max(0, idx["i"] - 1)
-            _present, cnt = states[min(cur, len(states) - 1)]
-            return [{} for _ in range(cnt)]
-
-    verifier3 = ActionVerifier(card_detector=SteppingDetector())
-    ok3 = verifier3.wait_target_card_consumed(
-        next_frame,
-        unit="芬",
+def _consumed(states: list[str], timeout_s: float = 0.3) -> tuple[bool, int]:
+    det = _BarDetector(states)
+    ok = ActionVerifier(card_detector=det).wait_target_card_consumed(
+        lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+        unit="望",
         cards_before=6,
-        misses=3,
-        timeout_s=1.0,
-        poll_interval_s=0.005,
+        timeout_s=timeout_s,
+        poll_interval_s=0.01,
     )
-    assert ok3 is True
-    assert idx["i"] == 6
+    return ok, det.looks
+
+
+def test_wait_target_card_consumed_rules() -> None:
+    """部署成败（用户 2026-12-04 定）：先看卡还在不在待部署区，不在就成功；还在就看进没进再部署时间。看到一次就算。"""
+    # 卡不在了，卡数没少也算成功（望部署后多出一张棋子卡）
+    assert _consumed(["gone"]) == (True, 1)
+    # 卡还在、进了再部署时间（棋子叠卡 ×6→×5）→ 成功
+    assert _consumed(["cooling"]) == (True, 1)
+    # 卡还亮着不算完：朝向还没选完时卡还在栏里（实机芬放 F9，约 0.5 秒后才消失），接着看
+    assert _consumed(["lit", "lit", "gone"]) == (True, 3)
+    # 到时间还亮着 → 失败
+    ok, _ = _consumed(["lit"], timeout_s=0.05)
+    assert ok is False
+    # 看不到卡栏（被挡住）就等下一帧，一直看不到到时间判失败
+    assert _consumed(["hidden", "gone"]) == (True, 2)
+    ok, _ = _consumed(["hidden"], timeout_s=0.05)
+    assert ok is False
 
 
 def test_save_deploy_fail_readonly_frame_and_unicode_path(tmp_path: Any) -> None:

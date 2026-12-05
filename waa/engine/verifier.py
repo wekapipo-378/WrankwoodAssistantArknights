@@ -149,42 +149,43 @@ class ActionVerifier:
         self,
         get_frame_fn: Callable[[], np.ndarray | FramePacket | None],
         unit: str,
-        cards_before: int | None,
-        misses: int = 3,
+        cards_before: int | None = None,
         timeout_s: float = 0.9,
         scope_units: Iterable[str] | None = None,
         *,
         poll_interval_s: float = 0.12,
     ) -> bool:
-        """Verify deployment success via dual confirmation:
+        """部署成败（用户 2026-12-04 定）：
 
-        Requires ``misses`` consecutive frames where:
-          1. ``target_card_present`` returns ``False`` (card bar visible & target absent), AND
-          2. if ``cards_before`` is known (>0), ``card_count`` strictly decreased (< ``cards_before``).
+        1. 看到一次这张卡不在待部署区了 → 成功（不看卡数：望部署后会多出一张棋子卡）；
+        2. 还在，但进了再部署时间（暗红冷却）→ 成功（棋子这类叠卡用了一张还在）；
+        3. 还在、亮着 → 接着看（朝向还没选完时卡还在栏里），到 ``timeout_s`` 还亮着判失败。
+        ``cards_before`` 不再参与判断。
         """
-        need_misses = max(1, int(misses))
         deadline = time.perf_counter() + max(0.0, float(timeout_s))
-        streak = 0
-
         while True:
             frame = _unwrap_frame(get_frame_fn())
             present = self.target_card_present(frame, unit, scope_units=scope_units)
-            gone = present is False
-            if gone and cards_before is not None and cards_before > 0:
-                now_count = self.card_count(frame)
-                if now_count is not None and now_count >= cards_before:
-                    gone = False
-
-            if gone:
-                streak += 1
-                if streak >= need_misses:
-                    return True
-            else:
-                streak = 0
-
+            if present is False:
+                return True
+            if present is True and self._target_card_cooling(frame, unit, scope_units):
+                return True
             if time.perf_counter() >= deadline:
                 return False
             hybrid_sleep(poll_interval_s)
+
+    def _target_card_cooling(
+        self, frame_bgr: np.ndarray | None, unit: str, scope_units: Iterable[str] | None
+    ) -> bool:
+        detail_fn = getattr(self.card_detector, "locate_operator_detail", None)
+        if not callable(detail_fn) or frame_bgr is None:
+            return False
+        try:
+            detail = detail_fn(frame_bgr, unit, scope_units=scope_units)
+        except Exception as exc:
+            logger.warning("查卡冷却失败 %s：%r", unit, exc)
+            return False
+        return bool(detail and detail.get("cooling"))
 
     def target_tile_check(
         self,

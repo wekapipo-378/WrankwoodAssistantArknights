@@ -840,7 +840,7 @@ def test_deploy_fail_cancels_pending_and_saves_debug_png(
     orig_wait = verifier.wait_target_card_consumed
     verifier.wait_target_card_consumed = (  # type: ignore[method-assign]
         lambda get_fn, unit, cards_before, **kw: orig_wait(
-            get_fn, unit, cards_before, misses=2, timeout_s=0.05, poll_interval_s=0.01, **kw
+            get_fn, unit, cards_before, timeout_s=0.05, poll_interval_s=0.01, **kw
         )
     )
 

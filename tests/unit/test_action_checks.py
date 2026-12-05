@@ -132,11 +132,11 @@ def test_selected_raised_card_is_seen(tmp_path: Path) -> None:
 
 
 def test_look_alike_card_not_taken_for_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """要找的卡不在栏里时，长得有点像的别人的卡（0.70~0.85）不能当成它（芬 -> 伊内丝）。"""
+    """要找的卡不在栏里时，长得有点像的别人的卡（0.70~门槛）不能当成它（芬 -> 伊内丝）。"""
     from waa.perception import card_detector as cd
 
     target, other = _smooth(31), _smooth(32)
-    look_alike = cv2.addWeighted(target, 0.62, other, 0.38, 0)
+    look_alike = cv2.addWeighted(target, 0.55, other, 0.45, 0)
     det = _detector(tmp_path, {"芬": target, "路人": other})
     frame = _card_row([look_alike, other])
     # 前提：这张像的卡对「芬」的分数落在旧门槛 0.70 和新门槛之间
@@ -188,3 +188,10 @@ def test_deploy_fail_screenshot_keeps_unit_name(tmp_path: Path) -> None:
     assert Path(b).name == "deploy_fail_1110_伊内丝.png"
     c = verifier.save_deploy_fail(bgr, frame=1, unit="a/b:c", drop_screen=(10, 10), geom=None)
     assert c is not None and Path(c).name == "deploy_fail_1_a_b_c.png"
+
+
+def test_locate_threshold_between_impostor_and_selected_card() -> None:
+    """门槛（2026-12-04 实机，编队 12 人 + 棋子）：别人的卡最高 0.73，被选中上移的真卡最低 0.82。"""
+    from waa.perception import card_detector as cd
+
+    assert 0.73 < cd.CARD_LOCATE_MIN_MATCH < 0.82
