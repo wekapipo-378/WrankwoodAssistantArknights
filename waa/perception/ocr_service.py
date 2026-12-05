@@ -355,6 +355,9 @@ class OcrService:
         self._engine: Any = None
         self._engine_initialized = False
         self._buffer_fast_path_ok = True
+        # 后台识字和临时识字共用一个引擎，WinRT 不许同时跑两个 RecognizeAsync：在 worker 循环里排队
+        self._engine_lock: asyncio.Lock | None = None
+        self._engine_lock_loop: asyncio.AbstractEventLoop | None = None
 
         self._bg_lock = threading.Lock()
         self._pending_bg: tuple[np.ndarray | None, np.ndarray | None] | None = None
@@ -498,6 +501,14 @@ class OcrService:
         decoder = await BitmapDecoder.create_async(stream)
         return await decoder.get_software_bitmap_async()
 
+    async def _engine_recognize(self, engine: Any, bitmap: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        if self._engine_lock is None or self._engine_lock_loop is not loop:
+            # 锁只能在建它的循环里用；万一起了第二个 worker 循环，就给它自己一把
+            self._engine_lock, self._engine_lock_loop = asyncio.Lock(), loop
+        async with self._engine_lock:
+            return await engine.recognize_async(bitmap)
+
     async def _recognize_lines_async(self, bgr: np.ndarray | None) -> list[str]:
         if bgr is None or getattr(bgr, "size", 0) == 0:
             return []
@@ -506,7 +517,7 @@ class OcrService:
             return []
         bitmap = await self._bgr_to_bitmap(bgr)
         try:
-            result = await engine.recognize_async(bitmap)
+            result = await self._engine_recognize(engine, bitmap)
             return [line.text or "" for line in result.lines]
         finally:
             try:
@@ -527,7 +538,7 @@ class OcrService:
             return []
         bitmap = await self._bgr_to_bitmap(bgr)
         try:
-            result = await engine.recognize_async(bitmap)
+            result = await self._engine_recognize(engine, bitmap)
             out: list[dict[str, Any]] = []
             for line in result.lines:
                 words: list[dict[str, Any]] = []
