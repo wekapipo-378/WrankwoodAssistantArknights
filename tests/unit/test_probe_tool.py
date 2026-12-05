@@ -126,3 +126,41 @@ def test_step_lines_merges_repeated_start_of_same_action() -> None:
         _ev("action_done", 2.5, action_id="a", status="ok", actual_frame=599, note="成功"),
     ]
     assert probe.step_lines(events, {}) == ["a 技能 ok 帧599 试2次 共1.50s | 选中干员1.50"]
+
+
+def _rows(*spec: tuple[int, int, int, int]) -> list[dict[str, str]]:
+    """(帧号, 相位, 一圈帧数, 条宽) → clock.csv 的行。"""
+    return [dict(frame=str(f), phase=str(p), cycle_len=str(c), bar_width=str(w)) for f, p, c, w in spec]
+
+
+def test_phase_slips_none_when_frames_follow_bar() -> None:
+    # 30 帧一圈，接着一圈 31 帧（模型给的），帧号都对得上
+    rows = _rows((28, 28, 30, 168), (29, 29, 30, 174), (30, 0, 30, 0), (32, 2, 31, 5), (60, 30, 31, 180), (62, 1, 30, 5))
+    assert probe.phase_slips(rows) == []
+
+
+def test_phase_slips_frame_lags_game() -> None:
+    # 20261204_191845：第 30 帧后条宽 0 冻结，第 31 帧时条已到相位 2 → 帧号比游戏慢 1
+    rows = _rows((29, 29, 30, 174), (30, 0, 30, 0), (31, 1, 30, 0), (31, 2, 30, 5), (32, 3, 30, 12), (61, 2, 30, 5))
+    assert probe.phase_slips(rows) == [(31, -1)]
+
+
+def test_phase_slips_frame_ahead_of_game() -> None:
+    # 帧号走了一格，条没动（相位还是 29）→ 帧号比游戏快 1；之后照新的对齐继续，不重复报
+    rows = _rows((1110, 29, 30, 180), (1111, 0, 30, 180), (1111, 29, 30, 180), (1113, 1, 30, 5), (1142, 0, 30, 0), (1143, 1, 30, 5))
+    assert probe.phase_slips(rows) == [(1111, 1)]
+
+
+def test_phase_slips_skips_blank_rows() -> None:
+    rows = [dict(frame="0", phase="", cycle_len="", bar_width="")] + _rows((5, 5, 30, 24), (6, 6, 30, 30))
+    assert probe.phase_slips(rows) == []
+
+
+def test_slip_lines_wording() -> None:
+    assert probe.slip_lines([]) == []
+    assert probe.slip_lines([(31, -1)]) == ["从第 31 帧起帧号比游戏慢 1 帧（动作可能晚）"]
+    assert probe.slip_lines([(31, -1), (1111, 1)]) == [
+        "从第 31 帧起帧号比游戏慢 1 帧（动作可能晚）",
+        "从第 1111 帧起帧号和游戏对上了",
+    ]
+    assert probe.slip_lines([(1111, 2)]) == ["从第 1111 帧起帧号比游戏快 2 帧（动作可能早）"]

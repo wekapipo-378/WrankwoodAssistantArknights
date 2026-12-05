@@ -32,7 +32,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -169,6 +169,56 @@ def step_lines(events: list[dict[str, Any]], labels: dict[str, str]) -> list[str
     if cur is not None:
         lines.append(f"{cur['head']} 没做完")
     return lines
+
+
+def phase_slips(rows: Iterable[dict[str, str]]) -> list[tuple[int, int]]:
+    """clock.csv 里帧号和费用条相位对不上的地方：[(帧号, 这次差几帧)]。
+
+    每圈起点 = 帧号 - 相位；同一圈起点不变，下一圈起点 = 上一圈起点 + 一圈帧数（30 或 31，模型给）。
+    对不上时按一圈取余算差：正 = 帧号比游戏快，负 = 帧号比游戏慢。条宽 0 的行不算。
+    """
+    slips: list[tuple[int, int]] = []
+    start = length = None
+    for row in rows:
+        try:
+            frame, phase, cyc, width = (int(float(row[k])) for k in ("frame", "phase", "cycle_len", "bar_width"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if width <= 0:
+            continue
+        s = frame - phase
+        if start is None or length is None or s == start:
+            start, length = s, cyc
+            continue
+        k = (s - start + length // 2) % length - length // 2  # 按一圈取余，挑最近的那圈比
+        if k:
+            slips.append((frame, k))
+        start, length = s, cyc
+    return slips
+
+
+def slip_lines(slips: list[tuple[int, int]]) -> list[str]:
+    lines: list[str] = []
+    total = 0
+    for frame, k in slips:
+        total += k
+        if total == 0:
+            lines.append(f"从第 {frame} 帧起帧号和游戏对上了")
+        elif total < 0:
+            lines.append(f"从第 {frame} 帧起帧号比游戏慢 {-total} 帧（动作可能晚）")
+        else:
+            lines.append(f"从第 {frame} 帧起帧号比游戏快 {total} 帧（动作可能早）")
+    return lines
+
+
+def _clock_slip_lines(path: Path) -> list[str]:
+    import csv
+
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        lines = slip_lines(phase_slips(csv.DictReader(f)))
+    return lines[:3] + ([f"……还有 {len(lines) - 3} 处"] if len(lines) > 3 else [])
 
 
 def fit_lines(lines: list[str], limit: int) -> list[str]:
@@ -497,6 +547,7 @@ def real_test(axis: str, *, restart: bool, max_s: float = 150.0) -> int:
         labels = axis_labels(json.loads(Path(axis).read_text(encoding="utf-8")))
         from tools import run_summary as rs
 
+        out += _clock_slip_lines(runs[-1] / "clock.csv")  # 放在前面，免得被每一步耗时挤掉
         out += step_lines(rs._read_events(runs[-1] / "events.jsonl"), labels)
         out += _summary_lines(runs[-1], started)
     print("\n".join(fit_lines(out, 20)))
